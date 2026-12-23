@@ -980,9 +980,14 @@ class Table:
                     "rows are positions (0, 1, 2 ...), and these look like index labels. Use "
                     "table.position(labels), or labels.to_numpy() if they really are positions")
         array = np.asarray(rows)
-        listed = rows if isinstance(rows, (list, tuple)) else [rows]
-        if array.dtype.kind in "fO" and array.size and all(type(row) is int for row in listed):
-            raise self._outside(max(listed, key=abs))  # too big for NumPy's whole numbers
+        if array.dtype.kind in "fO" and array.size:
+            # Whole numbers all the same: one is too big for NumPy, or they are from old pandas.
+            listed = rows if isinstance(rows, (list, tuple)) else array.ravel().tolist()
+            if all(type(row) is int for row in listed):
+                far = max(listed, key=abs)
+                if not -n <= far < n:
+                    raise self._outside(far)
+                array = np.array(listed, dtype=np.int64)
         if array.dtype == bool:
             if array.shape != (n,):
                 raise IndexError(f"the mask has shape {array.shape}, the table has {n} rows")

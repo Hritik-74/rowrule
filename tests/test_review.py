@@ -50,9 +50,14 @@ def test_a_huge_row_number_from_numpy_or_pandas():
         t = rr.table({"x": [1, 2, 3, 4]}, [double])
         with pytest.raises(IndexError, match="row 18446744073709551615 is outside"):
             t.remove(rows)
-    t = rr.table({"x": [1, 2, 3, 4]}, [double])
-    t.remove(np.array([1, 3], dtype=np.uint64))  # an ordinary unsigned position still works
-    assert t["x"].tolist() == [1, 3]
+    for rows in (np.array([1, 3], dtype=np.uint64), pd.Series([1, 3], dtype="uint64"),
+                 pd.array([1, 3], dtype="UInt64"), np.array([1, 3], dtype=object)):
+        t = rr.table({"x": [1, 2, 3, 4]}, [double])
+        t.remove(rows)  # an ordinary position still works
+        assert t["x"].tolist() == [1, 3]
+    for rows in (np.array([1.0, 3.0]), [1.0], np.array([1, None], dtype=object), ["1"]):
+        with pytest.raises(TypeError, match="positions"):
+            rr.table({"x": [1, 2, 3, 4]}).remove(rows)
 
 
 # -- a list inside a cell could be changed from outside, and results went stale --------------
