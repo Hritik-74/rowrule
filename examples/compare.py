@@ -65,7 +65,7 @@ print(f"{n} rows, python {sys.version.split()[0]}, numpy {np.__version__}, "
       f"pandas {pd.__version__}")
 
 show("rowrule, including rr.table(df)",
-     lambda: rr.table(frame, [discount, payable])["payable"].tolist())
+     lambda: rr.table(frame, [discount, payable])["payable"], times=9)
 show("a plain Python loop", lambda: [whole(o) for o in frame.itertuples()], times=3)
 show("df.apply(rule, axis=1)", lambda: frame.head(few).apply(whole, axis=1), few, times=3)
 

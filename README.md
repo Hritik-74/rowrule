@@ -90,13 +90,13 @@ The rule at the top on 100,000 rows, in each tool the fastest way we know, on a 
 
 | | time | same answers as the plain Python rule | tells you why |
 |---|---|---|---|
-| Numba 0.68, once compiled (the first call takes 1.2 s) | 0.3 ms | 1.4% of the rows differ by 0.01 | no |
+| Numba 0.68, once compiled (the first call takes 1.1 s) | 0.2 ms | 1.4% of the rows differ by 0.01 | no |
 | NumPy by hand, `np.select` | 2.2 ms | 1.4% of the rows differ by 0.01 | no |
-| **rowrule**, including building the table | 29 ms | all | yes, with the source line |
-| `[rule(o) for o in df.itertuples()]` | 190 ms | all | no |
-| rule-engine 5.2 | 1,800 ms | all | no |
-| ZEN 2.1, `evaluate_batch` | 4,200 ms | 1.7% of the rows differ by 0.01 | a trace with the result of each step |
-| `df.apply(rule, axis=1)` | 5,700 ms | 1.4% of the rows differ by 0.01 | no |
+| **rowrule**, including building the table | 10 ms | all | yes, with the source line |
+| `[rule(o) for o in df.itertuples()]` | 180 ms | all | no |
+| rule-engine 5.2 | 1,600 ms | all | no |
+| ZEN 2.1, `evaluate_batch` | 4,100 ms | 1.7% of the rows differ by 0.01 | a trace with the result of each step |
+| `df.apply(rule, axis=1)` | 5,200 ms | 1.4% of the rows differ by 0.01 | no |
 
 Run it yourself: `python examples/compare.py`.
 
