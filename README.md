@@ -49,10 +49,8 @@ assert discount(SimpleNamespace(total=9000, years=5)) == 0.15
 
 ## Install
 
-Version 0.1 is not on PyPI yet. From GitHub:
-
 ```
-pip install git+https://github.com/Hritik-74/rowrule
+pip install rowrule
 ```
 
 It needs Python 3.10 or newer and NumPy. pandas is optional.
@@ -309,10 +307,10 @@ are all fine. What to change:
 
 ## Examples
 
-- [`examples/pricing.py`](examples/pricing.py): discounts, linked customers, what-if
-- [`examples/loans.py`](examples/loans.py): decisions with missing data
-- [`examples/payroll.py`](examples/payroll.py): pandas in, pandas out, helper functions
-- [`examples/benchmark.py`](examples/benchmark.py): the numbers above, on your machine
+- [`examples/pricing.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/pricing.py): discounts, linked customers, what-if
+- [`examples/loans.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/loans.py): decisions with missing data
+- [`examples/payroll.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/payroll.py): pandas in, pandas out, helper functions
+- [`examples/benchmark.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/benchmark.py): the numbers above, on your machine
 
 ## Development
 

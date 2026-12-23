@@ -22,6 +22,7 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/Hritik-74/rowrule"
 Issues = "https://github.com/Hritik-74/rowrule/issues"
+Changelog = "https://github.com/Hritik-74/rowrule/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 pandas = ["pandas>=2.0"]
