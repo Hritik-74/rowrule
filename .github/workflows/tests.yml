@@ -1,0 +1,44 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.versions && ', oldest numpy and pandas' || '' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.12", "3.14"]
+        exclude:  # GitHub has few Mac machines: test the oldest and the newest Python there
+          - os: macos-latest
+            python: "3.12"
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+            versions: "numpy==1.26.* pandas==2.0.*"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install ".[test]" ${{ matrix.versions }}
+      - run: python -m pytest
+      # New random programs and tables on every run, compared with plain Python.
+      - run: python tests/fuzz.py --programs 2000 --seed ${{ github.run_number }}
+      - run: python tests/fuzz_tables.py --worlds 200 --seed ${{ github.run_number }}
+      - run: python examples/pricing.py
+      - run: python examples/loans.py
+      - run: python examples/payroll.py

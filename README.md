@@ -1,5 +1,7 @@
 # rowrule
 
+[![tests](https://github.com/Hritik-74/rowrule/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Hritik-74/rowrule/actions/workflows/tests.yml)
+
 Write a rule for **one** record in plain Python. Run it on every row, ask **why** a value came
 out the way it did, and try **what-if** changes without touching the original.
 
