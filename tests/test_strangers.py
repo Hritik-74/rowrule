@@ -3,6 +3,7 @@
 import collections
 import json
 import tracemalloc
+import types
 
 import numpy as np
 import pytest
@@ -43,11 +44,14 @@ def back(o):
 
 
 @pytest.mark.parametrize("n", SIZES)
-@pytest.mark.parametrize("rule, column, bad, good, error", [
-    (parsed, "text", "[" * 100_000, "[1]", RecursionError), (long, "n", 10**15, 1, MemoryError)],
+@pytest.mark.parametrize("rule, column, bad, good", [
+    (parsed, "text", "[" * 1_000_000, "[1]"), (long, "n", 10**15, 1)],
     ids=["RecursionError", "MemoryError"])
-def test_only_the_bad_row_fails(rule, column, bad, good, error, n):
+def test_only_the_bad_row_fails(rule, column, bad, good, n):
     name = rule.__name__
+    with pytest.raises((RecursionError, MemoryError, ValueError)) as plain:
+        rule(types.SimpleNamespace(**{column: bad}))
+    error = plain.type  # with a big stack, Python 3.14 reads all brackets: then a ValueError
 
     def after(o):
         return o[name] + 1
