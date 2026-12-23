@@ -12,12 +12,13 @@ permissions:
 
 jobs:
   tests:
-    name: macos-latest, Python ${{ matrix.python }}
-    runs-on: macos-latest
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        os: [macos-latest, macos-15-intel]  # Apple silicon and Intel, which have separate queues
         python: ["3.10", "3.14"]
     steps:
       - uses: actions/checkout@v7
