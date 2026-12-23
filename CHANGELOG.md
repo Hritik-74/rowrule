@@ -23,6 +23,21 @@
 - `append({"id": 7, "tags": ["new"]})` adds one row with a list in it. Before, this was an error
   about columns of different lengths.
 
+A security review, with tables whose cells come from strangers in mind, found these. All are in
+0.1.0 too:
+
+- A `MemoryError` or `RecursionError` caused by one row, for example by `json.loads` on a text
+  with 100,000 brackets, stopped the rule for all rows. Now only that row fails. A rule can return
+  a list that is nested very deeply, and `check` can compare it.
+- A rule such as `sum(x.total for x in o.customer.orders)` needed memory for all pairs at once: 2.6
+  GB for 6,000 orders of one customer. Now it works in parts.
+- A rule that follows itself up a chain, such as `o.pay + total(o.boss)`, copied the whole column
+  for every step of the chain. Now it is copied once.
+- `why` and error messages work for numbers of more than 4,300 digits. Line breaks and control
+  characters in column names and exception texts are shown as `\n` and `\x1b`, so a cell cannot
+  add a false line to a log.
+- `append` checks the names before it builds columns from a list of dicts.
+
 ## 0.2.1 (2026-12-23)
 
 Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them:

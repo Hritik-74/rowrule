@@ -87,7 +87,7 @@ class Why:
 
     def _lines(self, depth: int, shown: set[int], short: bool = False) -> list[str]:
         pad = "    " * depth
-        head = f"{pad}{self.field} = {self._shown}{self._note}"
+        head = f"{pad}{printable(self.field)} = {self._shown}{self._note}"
         if self.kind != "rule" or short:
             return [head]
         if id(self) in shown:
@@ -108,7 +108,7 @@ class Why:
                 out += read._lines(depth + 1, shown, short=alike[kind] > 1)
         for kind, count in alike.items():
             if count > _SHOWN:
-                out.append(f"{pad}    ... and {count - _SHOWN} more like {kind}")
+                out.append(f"{pad}    ... and {count - _SHOWN} more like {printable(kind)}")
         return out
 
 
@@ -161,7 +161,7 @@ def fail_again(table: Table, row: int, field: str) -> tuple[list[str], BaseExcep
     seen = {}
     for label, where, at, name, value in watcher.log:
         if not isinstance(value, Record):
-            seen[label] = f"{label}={value!r}"
+            seen[label] = f"{printable(label)}={value_text(value)}"
             if value is None and _is_link(where, name):
                 seen[label] += f" ({_absent(where, at, name)})"
     return list(seen.values()), error
@@ -218,7 +218,7 @@ def _start(table: Table, row: int, field: str, label: str, done: dict) -> Why:
                   table._name, row, table._index_label(row))
         if column.errors and row in column.errors:
             error = column.errors[row].error
-            why._shown = f"failed with {type(error).__name__}: {error}"
+            why._shown = f"failed with {error_text(error)}"
         elif label[:-len(field)].endswith("].") and _is_labelled(table, row):
             why._note = f"  (index label {_text(why.label)})"
     if "[" in label[:-len(field)]:
@@ -291,7 +291,32 @@ def _text(value: Any) -> str:
         return _place(value.__rr_view__.table, value.__rr_row__)
     if isinstance(value, Records):
         return f"{len(value)} rows of {value._view.table._name}"
-    return repr(value)
+    return value_text(value)
+
+
+def value_text(value: Any) -> str:
+    """repr(value). Python refuses that for a number of 5,000 digits, and for a list that is
+    nested very deeply, and a message about the value must not fail because of it."""
+    try:
+        return repr(value)
+    except Exception as err:
+        return f"<{type(value).__name__} that cannot be shown: {type(err).__name__}>"
+
+
+def error_text(error: BaseException) -> str:
+    """In one line. The text can hold a cell with line breaks, and then what comes after them
+    would look like another line of the explanation."""
+    try:
+        text = str(error)
+    except Exception:
+        text = "(it has no text)"
+    return f"{type(error).__name__}: {printable(text)}"
+
+
+def printable(text: str) -> str:
+    """The text with line breaks and other control characters written as \\n, \\x1b and so on."""
+    return text if text.isprintable() else "".join(
+        c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def _short(value: Any) -> str:

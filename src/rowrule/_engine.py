@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import collections
 import datetime
 import decimal
 import math
@@ -97,6 +98,7 @@ class Many:
 
 
 LISTS = "a list or dict in a cell, used by a function or method that could change it"
+PAIRS = 1_000_000  # rows of another table that are looked at together, see grouped()
 BLOCK = 16_384  # rows
 _COUNT = np.arange(2 * BLOCK)
 _COUNT.setflags(write=False)
@@ -306,6 +308,10 @@ class Run:
             if isinstance(index, Const) and isinstance(index.value, str):
                 return self.field(base, index.value)
             raise Bail("a field name that changes from row to row")
+        if isinstance(base, Column) and base.has_lists and any(
+                hasattr(kind, "__missing__") and kind is not collections.Counter
+                for kind in set(map(type, base.data.tolist()))):
+            raise Bail(LISTS)  # reading a new key of a defaultdict adds it
         return self.each(op.getitem, [base, index], len(at))
 
     def on_Tuple(self, node: ast.Tuple, frame: Frame, at: np.ndarray) -> Any:
@@ -480,19 +486,26 @@ class Run:
             raise Bail("a start or default value that changes from row to row")
         names = [k.arg for k in node.keywords]
         self.in_blocks = False
-        rows, owner = source.link.flatten(source.parents)
-        inner = Frame(len(rows), frame, at[owner])
-        inner.names[gen.target.id] = Variable(Rows(source.table, rows, source.path))
-        keep, values = inner.everyone, []
-        for test in gen.ifs:
+        fixed, out = [e.value for e in extra], []
+        # For an order, `sum(x.total for x in o.customer.orders)` looks at all orders of its
+        # customer. If 20,000 orders have the same customer that is 400 million, too many to
+        # have in memory at the same time.
+        ends = np.cumsum(source.link.counts(source.parents))
+        cuts = np.searchsorted(ends, np.arange(PAIRS, ends[-1], PAIRS)) if len(ends) else []
+        for part in np.split(np.arange(len(at)), np.unique(cuts)):
+            rows, owner = source.link.flatten(source.parents[part])
+            inner = Frame(len(rows), frame, at[part][owner])
+            inner.names[gen.target.id] = Variable(Rows(source.table, rows, source.path))
+            keep, values = inner.everyone, []
+            for test in gen.ifs:
+                if len(keep):
+                    keep = keep[self.truth(self.eval(test, inner, keep), len(keep))]
             if len(keep):
-                keep = keep[self.truth(self.eval(test, inner, keep), len(keep))]
-        if len(keep):
-            values = self.pylist(self.eval(comp.elt, inner, keep), len(keep))
-        edges = np.searchsorted(owner[keep], np.arange(len(at) + 1)).tolist()
-        fixed = [e.value for e in extra]
-        return self.collected([_call(fn.value, [values[a:b], *fixed], names)
-                               for a, b in zip(edges, edges[1:])], len(at))
+                values = self.pylist(self.eval(comp.elt, inner, keep), len(keep))
+            edges = np.searchsorted(owner[keep], np.arange(len(part) + 1)).tolist()
+            out += [_call(fn.value, [values[a:b], *fixed], names)
+                    for a, b in zip(edges, edges[1:])]
+        return self.collected(out, len(at))
 
     # -- building blocks ---------------------------------------------------------------
 

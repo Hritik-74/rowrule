@@ -34,7 +34,7 @@ from ._columns import (
 )
 from ._engine import Run
 from ._errors import CycleError, RuleError, SlowRuleWarning, UnknownField
-from ._explain import Why, explain, fail_again
+from ._explain import Why, error_text, explain, fail_again, printable, value_text
 from ._records import Failure, Record, View, in_one_rule, is_own_recursion, run_records
 from ._source import TOO_DEEP, Rule, settled, unchanged
 
@@ -60,8 +60,8 @@ class Link:
         for row, value in enumerate(keys):
             if value is not None and where.setdefault(value, row) != row:
                 raise ValueError(
-                    f"cannot link to {plan.target!r}: {_columns_text(plan.key)}={value!r} is on "
-                    f"rows {where[value]} and {row}, but a key must be unique")
+                    f"cannot link to {plan.target!r}: {_columns_text(plan.key)}="
+                    f"{value_text(value)} is on rows {where[value]} and {row}, but a key must be unique")
         wanted = _key_values(group.tables[plan.source], plan.on)
         self.index = np.fromiter((-1 if v is None else where.get(v, -1) for v in wanted),
                                  dtype=np.int64, count=len(wanted))
@@ -69,8 +69,8 @@ class Link:
         if present is not None and where and not (self.index >= 0).any():
             group.warnings.append((
                 f"no {plan.source}.{_columns_text(plan.on)} matches any "
-                f"{plan.target}.{_columns_text(plan.key)} (for example {present!r} against "
-                f"{next(iter(where))!r}). Are both the same type?", UserWarning))
+                f"{plan.target}.{_columns_text(plan.key)} (for example {value_text(present)} "
+                f"against {value_text(next(iter(where)))}). Are both the same type?", UserWarning))
         order = np.argsort(self.index, kind="stable")
         self.order = order[np.searchsorted(self.index[order], 0):]
         self.starts = np.searchsorted(self.index[self.order], np.arange(len(keys) + 1))
@@ -203,7 +203,8 @@ class Check:
             return text + (f"; {self.failed} more raise the same error in both (see errors())"
                            if self.failed else "")
         lines = [f"{len(self.differences)} of {self.compared} values differ from plain Python"]
-        lines += [f"  row {row}, {rule}: rowrule {ours!r}, Python {theirs!r}"
+        lines += [f"  row {row}, {rule}: rowrule {value_text(ours)}, "
+                  f"Python {value_text(theirs)}"
                   for rule, row, ours, theirs in self.differences[:10]]
         return "\n".join(lines)
 
@@ -325,8 +326,9 @@ class Table:
         return self._size
 
     def __repr__(self) -> str:
-        return (f"<rowrule table {self._name!r}: {self._size} rows, "
-                f"inputs: {', '.join(self._inputs)}; rules: {', '.join(self._rules) or 'none'}>")
+        inputs, rules = printable(", ".join(self._inputs)), ", ".join(self._rules)
+        return (f"<rowrule table {self._name!r}: {self._size} rows, inputs: {inputs}; "
+                f"rules: {rules or 'none'}>")
 
     @property
     def name(self) -> str:
@@ -537,10 +539,11 @@ class Table:
                   if p.target == self._name and p.back]
         known = [*self.fields, *links]
         close = difflib.get_close_matches(name, known, 1)
-        hint = f" Did you mean {close[0]!r}?" if close else f" It has: {', '.join(known[:20])}."
+        has = f" It has: {printable(', '.join(known[:20]))}."
+        hint = f" Did you mean {close[0]!r}?" if close else has
         if name in _PANDAS_ROW and not adding:
-            hint = f" It has: {', '.join(known[:20])}. A record is not a pandas row: read a " \
-                   "field with o.total or o['total']; a missing value is None."
+            hint = has + " A record is not a pandas row: read a field with o.total or " \
+                         "o['total']; a missing value is None."
         elif not adding and not close and not links:
             hint += " A link to another table has to be made with link() first."
         if adding:
@@ -694,9 +697,9 @@ class Table:
             try:
                 run = Run(rule, self, note)
                 column = _settled_type(run.go(rows))
-            except (CycleError, MemoryError):
+            except CycleError:
                 raise
-            except Exception as err:
+            except Exception as err:  # with too little memory for all rows at once, too
                 if not isinstance(err, RecursionError) or is_own_recursion(err):
                     reason = str(err) if isinstance(err, Bail) else f"{type(err).__name__}: {err}"
                 elif in_one_rule(err):
@@ -757,7 +760,7 @@ class Table:
             values, cause = fail_again(self, row, name)
             if type(cause) is not type(failure.error):
                 cause = failure.error
-            message += f"\n  {type(cause).__name__}: {cause}"
+            message += f"\n  {error_text(cause)}"
             if isinstance(cause, AttributeError) and \
                     isinstance(cause.obj, (datetime.date, datetime.timedelta)):
                 message += " (dates reach a rule as Python datetimes, not pandas Timestamps)"
@@ -778,7 +781,7 @@ class Table:
     def _label(self, row: int) -> str:
         label = self._index_label(row)
         return f"row {row}" if type(label) is int and label == row \
-            else f"row {row} (index {label!r})"
+            else f"row {row} (index {value_text(label)})"
 
     # -- changing ------------------------------------------------------------------------
 
@@ -944,12 +947,10 @@ class Table:
             rows = [rows]  # also {"id": 7, "tags": ["new"]}: one row with a list in a cell
         if isinstance(rows, (list, tuple)) and not rows:
             return
+        if isinstance(rows, (list, tuple)) and all(isinstance(row, dict) for row in rows):
+            self._check_names(dict.fromkeys(name for row in rows for name in row))
         columns, labels = _read(rows)
-        for name in columns:
-            if name in self._rules:
-                raise TypeError(f"{name!r} is calculated by a rule and cannot be added")
-            if name not in self._inputs:
-                raise self._unknown(name, adding=True)
+        self._check_names(columns)
         size = len(next(iter(columns.values())))
         if not size:
             return
@@ -961,6 +962,14 @@ class Table:
         if self._index is not None or index is not None:
             index = self._extended_index(size, labels, index)
         self._replace_inputs(merged, self._size + size, index)
+
+    def _check_names(self, names: Iterable) -> None:
+        for name in names:
+            _check_name(name)
+            if name in self._rules:
+                raise TypeError(f"{name!r} is calculated by a rule and cannot be added")
+            if name not in self._inputs:
+                raise self._unknown(name, adding=True)
 
     def _extended_index(self, size: int, labels: Any, given: Any) -> Any:
         import pandas as pd
@@ -1264,9 +1273,11 @@ class Table:
             try:
                 if self._size and self._engine != "python":
                     run.go(np.arange(self._size))
-            except (CycleError, MemoryError):
+            except CycleError:
                 raise
             except RecursionError as err:
+                if is_own_recursion(err):
+                    return f"RecursionError: {err}"
                 if not in_one_rule(err):
                     raise
                 return TOO_DEEP
@@ -1320,12 +1331,32 @@ class _Oracle(View):
 
 
 def _equal(a: Any, b: Any) -> bool:
-    try:
-        if a == b:
-            return True
-    except Exception:  # NumPy arrays have no single answer
-        pass
-    return type(a) is type(b) and repr(a) == repr(b)  # for example Decimal("NaN")
+    todo, seen = [(a, b)], set()
+    while todo:
+        a, b = todo.pop()
+        try:
+            if a == b:
+                continue
+        except Exception:  # NumPy arrays have no single answer, and a list can be nested deeply
+            pass
+        kind = type(a)
+        if kind is not type(b) or (kind in (list, tuple, dict) and len(a) != len(b)):
+            return False
+        if kind in (list, tuple):
+            pairs = zip(a, b)
+        elif kind is dict and a.keys() == b.keys():
+            pairs = ((value, b[key]) for key, value in a.items())
+        else:
+            try:
+                if repr(a) == repr(b):  # for example Decimal("NaN")
+                    continue
+            except Exception:
+                pass
+            return False
+        if (id(a), id(b)) not in seen:
+            seen.add((id(a), id(b)))
+            todo += pairs
+    return True
 
 
 def _failed(error: BaseException) -> str:

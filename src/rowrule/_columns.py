@@ -107,8 +107,17 @@ _PLAIN = frozenset({bool, int, float, complex, str, bytes, _NONE, decimal.Decima
 
 
 def _has_container(value: Any) -> bool:
-    return isinstance(value, _CONTAINERS) or (
-        isinstance(value, tuple) and any(map(_has_container, value)))
+    if isinstance(value, _CONTAINERS) or not isinstance(value, tuple):
+        return isinstance(value, _CONTAINERS)
+    todo, seen = [value], {id(value)}
+    while todo:
+        for item in todo.pop():
+            if isinstance(item, _CONTAINERS):
+                return True
+            if isinstance(item, tuple) and id(item) not in seen:
+                seen.add(id(item))
+                todo.append(item)
+    return False
 
 
 def own(values: list) -> list:
@@ -253,6 +262,11 @@ def _numeric(values: list, types: set, missing: np.ndarray | None) -> Column | N
     return Column(np.array(values, dtype=bool), missing)
 
 
+_TOO_DEEP = ("{!r} has a value that is nested too deeply to be copied. Lists and dicts can be "
+             "nested as deeply as you like, but not when tuples or objects of other classes are "
+             "around them")
+
+
 def from_values(values: Any, *, name: str = "column") -> Column:
     """Build a column from whatever a user passes in. Always copies."""
     if hasattr(values, "columns"):
@@ -264,6 +278,8 @@ def from_values(values: Any, *, name: str = "column") -> Column:
             return _from_pandas(pd.Series(values))  # also an Index or a pandas array
         except (ValueError, OverflowError) as err:
             raise ValueError(f"{name!r}: {err}") from err
+        except RecursionError:
+            raise ValueError(_TOO_DEEP.format(name)) from None
     for convert in ("to_pylist", "to_list"):  # Arrow and Polars
         if hasattr(values, convert):
             values = getattr(values, convert)()
@@ -291,7 +307,10 @@ def from_values(values: Any, *, name: str = "column") -> Column:
     found = set(map(type, values))
     if any(hasattr(t, "nanosecond") or hasattr(t, "nanoseconds") for t in found):
         values = list(map(_python_date, values))
-    return stored(from_list(own(list(values))))
+    try:
+        return stored(from_list(own(list(values))))
+    except RecursionError:
+        raise ValueError(_TOO_DEEP.format(name)) from None
 
 
 def _python_date(value: Any) -> Any:

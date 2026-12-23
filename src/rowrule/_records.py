@@ -5,6 +5,7 @@ function on every row. This path defines the right answer; the column engine mus
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,7 @@ class View:
         # A rule may sort a list it finds in a cell, or take something out. So each call of a
         # rule gets copies of its own, and gets the same copy if it reads the cell twice.
         self.copies: dict[tuple[str, str, int], Any] = {}
+        self.lists: dict[tuple[str, str], list] = {}  # whole columns, when `bulk`
         self.refuse: Callable[[], None] | None = None  # set by the engine, which has no such calls
 
     def get(self, name: str, row: int) -> Any:
@@ -72,12 +74,18 @@ class View:
         view = type(self)(target, (*self.path, (kind, link.source, link.name)),
                           self.note, self.bulk)
         view.passed_on, view.copies, view.refuse = self.passed_on, self.copies, self.refuse
+        view.lists = self.lists  # a rule that follows itself up a chain has a view for each step
         return view
 
     def field(self, name: str) -> Callable[[int], Any]:
         self.note(self.path, self.table._name, name)
         column = self.table._column(name)
-        read = column.tolist().__getitem__ if self.bulk else column.item
+        read = column.item
+        if self.bulk:
+            key = self.table._name, name
+            if key not in self.lists:
+                self.lists[key] = column.tolist()
+            read = self.lists[key].__getitem__
         if column.has_lists:
             if self.refuse is not None:
                 self.refuse()
@@ -191,11 +199,22 @@ class Records:
 
 
 def holds_record(value: Any) -> bool:
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return any(map(holds_record, value))
-    if isinstance(value, dict):
-        return any(map(holds_record, value.values()))
-    return type(value) in (Record, Records)
+    """Without recursion: JSON can be nested more deeply than Python's stack allows."""
+    todo, seen = [value], set()
+    while todo:
+        value = todo.pop()
+        if type(value) in (Record, Records):
+            return True
+        if isinstance(value, dict):
+            inner = value.values()
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            inner = value
+        else:
+            continue
+        if id(value) not in seen:
+            seen.add(id(value))
+            todo += [v for v in inner if type(v) not in _PLAIN]
+    return False
 
 
 def in_one_rule(error: BaseException) -> bool:
@@ -210,13 +229,20 @@ def in_one_rule(error: BaseException) -> bool:
 
 
 def is_own_recursion(error: BaseException) -> bool:
-    """Did the user's own function call itself without end? Otherwise it is rowrule, or the code
-    that called it, that ran out of stack, which says nothing about this row."""
+    """Was it the user's own function, with the values of this row, that filled the stack? It
+    called itself without end, or something like json.loads found a text with 100,000 brackets.
+    Otherwise it was rowrule, or the code that called it, which says nothing about this row."""
     step, own = error.__traceback__, 0
+    frame = None if step is None else step.tb_frame
     while step is not None:
         own += not step.tb_frame.f_code.co_filename.startswith(_HERE)
         step = step.tb_next
-    return own > 50
+    if own > 50 or not in_one_rule(error):
+        return own > 50
+    depth = 0
+    while frame is not None:
+        depth, frame = depth + 1, frame.f_back
+    return depth * 2 < sys.getrecursionlimit()  # there was room enough when the rule started
 
 
 def run_records(rule: Rule, table: Table, rows: np.ndarray,
@@ -233,9 +259,9 @@ def run_records(rule: Rule, table: Table, rows: np.ndarray,
             if type(value) not in _PLAIN and holds_record(value):
                 raise TypeError("a rule must return a value, not a record. "
                                 "Return one of its fields instead")
-        except (CycleError, MemoryError):
+        except CycleError:
             raise
-        except Exception as err:
+        except Exception as err:  # also a MemoryError, for example of "x" * o.count
             if isinstance(err, RecursionError) and not is_own_recursion(err):
                 raise
             if view.passed_on and view.passed_on[0].error is err:
