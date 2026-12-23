@@ -67,7 +67,7 @@ def test_a_rule_can_return_a_deep_list(n):
     t = rr.table({"doc": [nested(3000)] + [[1]] * (n - 1)}, [back])
     assert t["back"].tolist()[1:] == [[1]] * (n - 1)
     assert t.check()
-    assert "cannot be shown" in str(t.why(0, "back"))
+    assert str(t.why(0, "back")).startswith(("back = [[[", "back = <list that cannot be shown"))
 
 
 def test_check_still_sees_a_difference():

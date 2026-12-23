@@ -61,7 +61,8 @@ class Link:
             if value is not None and where.setdefault(value, row) != row:
                 raise ValueError(
                     f"cannot link to {plan.target!r}: {_columns_text(plan.key)}="
-                    f"{value_text(value)} is on rows {where[value]} and {row}, but a key must be unique")
+                    f"{value_text(value)} is on rows {where[value]} and {row}, "
+                    "but a key must be unique")
         wanted = _key_values(group.tables[plan.source], plan.on)
         self.index = np.fromiter((-1 if v is None else where.get(v, -1) for v in wanted),
                                  dtype=np.int64, count=len(wanted))
