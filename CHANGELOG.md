@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (not released)
+## 0.2.0 (2026-12-23)
 
 - `table.remove(rows)` takes rows out.
 - `table.add(rule, column=values)` adds rules and columns after the table was made, or puts another
