@@ -42,7 +42,7 @@ class Column:
     `dtype`   its dtype, which is kept when the column is edited.
     """
 
-    __slots__ = ("data", "missing", "mixed", "uniform", "errors", "origin", "dtype")
+    __slots__ = ("data", "missing", "mixed", "uniform", "errors", "origin", "dtype", "_lists")
 
     def __init__(self, data: np.ndarray, missing: np.ndarray | None = None, *,
                  mixed: bool = False, uniform: type | None = None,
@@ -50,11 +50,20 @@ class Column:
         self.data, self.missing = data, missing
         self.mixed, self.uniform, self.errors = mixed, uniform, errors
         self.origin = self.dtype = None
+        self._lists: bool | None = None
 
     @property
     def kind(self) -> str:
         """'b', 'i', 'f' or 'O'."""
         return self.data.dtype.kind
+
+    @property
+    def has_lists(self) -> bool:
+        """Is there a list, a dict or another container in a cell?"""
+        if self._lists is None:
+            self._lists = may_hold_containers(self) and any(
+                map(_has_container, self.data.tolist()))
+        return self._lists
 
     def __len__(self) -> int:
         return len(self.data)
@@ -93,6 +102,8 @@ def objects(values: Sequence) -> np.ndarray:
 
 
 _CONTAINERS = (list, dict, set, bytearray, collections.deque, np.ndarray)
+_PLAIN = frozenset({bool, int, float, complex, str, bytes, _NONE, decimal.Decimal, datetime.date,
+                    datetime.datetime, datetime.time, datetime.timedelta})
 
 
 def _has_container(value: Any) -> bool:
@@ -105,10 +116,50 @@ def own(values: list) -> list:
 
     Used for what comes in and for what goes out: if the caller could change a list inside the
     table, results that were calculated from it would be out of date and nobody would know.
+    An object that is in many cells is copied once, and is in all of those cells again.
     """
     if not any(issubclass(t, (*_CONTAINERS, tuple)) for t in set(map(type, values))):
         return values
-    return [copy.deepcopy(v) if _has_container(v) else v for v in values]
+    memo: dict = {}
+    return [_copied(v, memo) if _has_container(v) else v for v in values]
+
+
+def own_one(value: Any) -> Any:
+    """own([value])[0]. Quick for what is in most cells: a list or dict of numbers and texts."""
+    kind = type(value)
+    if kind is list and _PLAIN.issuperset(map(type, value)):
+        return value[:]
+    if kind is dict and _PLAIN.issuperset(map(type, value.values())):
+        return value.copy()
+    return own([value])[0]
+
+
+def _copied(value: Any, memo: dict) -> Any:
+    """copy.deepcopy(value, memo), but several times faster for lists and dicts, and without
+    recursion: JSON from outside can be nested more deeply than Python's stack allows."""
+    top: list = []
+    todo: list = [([value], top)]
+    while todo:
+        old, new = todo.pop()
+        is_dict = type(old) is dict
+        if _PLAIN.issuperset(map(type, old.values() if is_dict else old)):
+            new.update(old) if is_dict else new.extend(old)
+            continue
+        for key, item in old.items() if is_dict else enumerate(old):
+            kind = type(item)
+            if kind is list or kind is dict:
+                found = memo.get(id(item))
+                if found is None:
+                    found = memo[id(item)] = kind()
+                    todo.append((item, found))
+                item = found
+            elif kind not in _PLAIN:
+                item = copy.deepcopy(item, memo)
+            if is_dict:
+                new[key] = item
+            else:
+                new.append(item)
+    return top[0]
 
 
 def for_user(column: Column) -> list:

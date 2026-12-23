@@ -2,6 +2,7 @@
 
 import contextlib
 import dis
+import inspect
 import sys
 
 import pytest
@@ -104,7 +105,7 @@ def codes():
         if isinstance(item, type) and item.__module__.startswith("rowrule"):
             todo += [v for v in vars(item).values() if v is not item]
         elif getattr(item, "__name__", "") in CHANGES and hasattr(item, "__code__"):
-            found.append(item.__code__)
+            found += [item.__code__, inspect.unwrap(item).__code__]
     return set(found)
 
 

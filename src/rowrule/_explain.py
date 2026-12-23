@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING, Any
 
 from ._columns import own
 from ._records import Record, Records, View
+from ._source import TOO_DEEP
 
 if TYPE_CHECKING:
     from ._source import Rule
     from ._table import Table
 
 _SHOWN = 6  # reads through one `sum(... for ...)` that are printed before "and 994 more"
+_DEEP = 300  # rules below each other that are printed: every level needs some of Python's stack
 _STEPS = 60  # a rule with a loop could take millions of steps
 _SIMPLE = (bool, int, float, str, decimal.Decimal, datetime.date, datetime.timedelta)
 _SIGNS = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
@@ -60,19 +62,22 @@ class Why:
         """Plain data for logs. With dates inside, use json.dumps(..., default=str).
 
         A value that is used twice is explained once; after that it has "repeated": True.
+        In a chain of more than 300 rules, the last one that is explained has "cut": True.
         """
         return self._dict(set())
 
-    def _dict(self, seen: set[int]) -> dict[str, Any]:
+    def _dict(self, seen: set[int], depth: int = 0) -> dict[str, Any]:
         out: dict[str, Any] = {"field": self.field, "value": self.value, "kind": self.kind}
         if self.kind != "constant":
             out.update(table=self.table, row=self.row, label=self.label)
         if id(self) in seen:
             out["repeated"] = True
+        elif self.kind == "rule" and depth > _DEEP:
+            out["cut"] = True
         elif self.kind == "rule":
             seen.add(id(self))
             out["steps"] = list(self.steps)
-            out["reads"] = [r._dict(seen) for r in self.reads]
+            out["reads"] = [r._dict(seen, depth + 1) for r in self.reads]
         return out
 
     def __str__(self) -> str:
@@ -87,6 +92,8 @@ class Why:
             return [head]
         if id(self) in shown:
             return [f"{head}  (explained above)"]
+        if depth > _DEEP:
+            return [f"{head}  (use why() on this one to see more)"]
         shown.add(id(self))
         out = [head, *(f"{pad}  | {step}" for step in self.steps)]
         alike: dict[str, int] = {}
@@ -250,9 +257,14 @@ def _run_once(table: Table, row: int, field: str, why: Why, ready: dict) -> list
     if rule not in ready:
         steps: list[str] = []
         constants: dict[str, Any] = {}
-        fn = rule.fn if rule.tree is None else _watched(rule, steps, constants)
-        ready[rule] = fn, steps, constants
-    fn, steps, constants = ready[rule]
+        fn, unknown = rule.fn, rule.slow
+        if rule.tree is not None:
+            try:
+                fn, unknown = _watched(rule, steps, constants), None
+            except RecursionError:
+                unknown = TOO_DEEP
+        ready[rule] = fn, steps, constants, unknown
+    fn, steps, constants, unknown = ready[rule]
     steps.clear()
     constants.clear()
     try:
@@ -262,8 +274,8 @@ def _run_once(table: Table, row: int, field: str, why: Why, ready: dict) -> list
             raise
         # Otherwise the rule that read this value caught the error, and the value says "failed".
     why.steps += steps
-    if rule.tree is None:
-        why.steps.append(f"(steps are not shown: {rule.slow})")
+    if unknown:
+        why.steps.append(f"(steps are not shown: {unknown})")
     if len(why.steps) > _STEPS:
         why.steps[_STEPS:] = [f"... and {len(why.steps) - _STEPS} more steps"]
     why.reads += [Why(name, value, "constant") for name, value in constants.items()]
@@ -285,6 +297,23 @@ def _text(value: Any) -> str:
 def _short(value: Any) -> str:
     text = _text(value)
     return text if len(text) <= 60 else f"{text[:57]}..."
+
+
+def _copied(tree: ast.FunctionDef) -> ast.FunctionDef:
+    """copy.deepcopy(tree), which needs too much of Python's stack for a rule with 200 `elif`s."""
+    top = copy.copy(tree)
+    todo: list[ast.AST] = [top]
+    while todo:
+        node = todo.pop()
+        for name, value in list(ast.iter_fields(node)):
+            if isinstance(value, ast.AST):
+                value = copy.copy(value)
+                todo.append(value)
+            elif isinstance(value, list):
+                value = [copy.copy(v) if isinstance(v, ast.AST) else v for v in value]
+                todo += [v for v in value if isinstance(v, ast.AST)]
+            setattr(node, name, value)
+    return top
 
 
 def _watched(rule: Rule, steps: list[str], constants: dict[str, Any]) -> Any:
@@ -530,7 +559,7 @@ def _watched(rule: Rule, steps: list[str], constants: dict[str, Any]) -> Any:
         visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = untouched
         visit_Match = visit_Global = visit_Nonlocal = visit_arg = untouched
 
-    tree = copy.deepcopy(rule.tree)
-    assert tree is not None
+    assert rule.tree is not None
+    tree = _copied(rule.tree)
     tree.body = Rewrite().statements(tree.body)
     return rule.rebuild(tree, tools)

@@ -5,6 +5,23 @@
 - `remove` and `set` with a two-dimensional NumPy array of dtype `object`, or a DataFrame of such
   columns, read it as one long list of rows and removed or changed all of them. Now this is a
   `TypeError`, as for any other two-dimensional array. (New in 0.2.1.)
+- A rule that changed a list or dict from a cell, for example with `o.scores.sort()`, changed the
+  table itself, and the table that a fork was made from. Other rules then saw the changed list, and
+  `pop` could happen twice. Now each call of a rule gets its own copy. (Since 0.1.0.)
+- When one thread replaced a whole column while another removed or appended rows, columns could end
+  up with different lengths and rules gave wrong results. `to_pandas` could give rows the wrong
+  labels, and reading during `link` or `unlink` could raise a `KeyError`. Now the whole call runs
+  before another thread gets its turn. (Since 0.1.0.)
+- When another thread changed a global while a rule was being calculated, some rows had the old
+  value and some the new one, and later changes were not noticed until `recalculate()`. Now the
+  rule is calculated again. (Since 0.1.0.)
+- `RecursionError` for a sum of about 500 terms, about 1,000 `elif`s (`why`: 160), values nested
+  about 500 levels deep, and printing `why` for a chain of about 1,500 rules. All of these work
+  now. Printing stops 300 rules down and says so.
+- One big dict or list in many cells was copied for every cell: 5 seconds for 5,000 rows. It is
+  copied once again. (New in 0.2.1.)
+- `append({"id": 7, "tags": ["new"]})` adds one row with a list in it. Before, this was an error
+  about columns of different lengths.
 
 ## 0.2.1 (2026-12-23)
 

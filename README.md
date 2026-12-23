@@ -359,7 +359,13 @@ are all fine. What to change:
 - **Records** are for reading. Compare them with `==`, not `is`, and do not return them, keep
   them, or pass them to a cached function.
 - **Lists or dicts in cells** are copied on the way in and on the way out, so change them with
-  `set`. Objects of your own classes are not copied: do not change them in place.
+  `set`. Each call of a rule gets its own copy too: a rule may sort a list from a cell, and no
+  other row or rule sees that. Objects of your own classes are not copied: do not change them in
+  place.
+- **To append one row with a list in it**, pass a dict: `append({"id": 7, "tags": ["new"]})`. If
+  every value is a list, the dict is read as columns, so put it in a list: `append([{...}])`.
+- **Threads** can share a table. One works at a time, and each call is done completely before the
+  next starts. A row number can mean another row after another thread's `remove`.
 - **A rule that follows itself up a chain**, such as an employee's level that depends on the
   manager's level, must call itself as a function: `1 + level(o.boss)`. Reading `o.boss.level`
   raises `CycleError`.
@@ -380,6 +386,7 @@ pip install -e ".[test]"
 pytest
 python tests/fuzz.py --programs 20000 --seed 1          # random rules against plain Python
 python tests/fuzz_tables.py --worlds 500 --seed 1       # random linked tables, edits, forks
+python tests/fuzz_lists.py --programs 5000 --seed 1     # random rules that change lists in cells
 ```
 
 MIT license.

@@ -50,6 +50,13 @@ _GROUPED = {sum, min, max, any, all, len, statistics.mean, statistics.median, st
 _PURE = {int, float, str, bool, len, abs, round, min, max, sum, tuple, frozenset,
          range, datetime.date, datetime.datetime, datetime.time, datetime.timedelta,
          decimal.Decimal}
+# These never change a list or dict that they are given, or that they belong to.
+_READERS = _PURE | _GROUPED | {sorted, list, dict, set, enumerate, zip, reversed, isinstance, type,
+                               repr, ascii, format, hash}
+_READING = {"get", "keys", "values", "items", "index", "count", "copy", "isdisjoint", "issubset",
+            "issuperset", "union", "intersection", "difference", "symmetric_difference", "find",
+            "startswith", "endswith", "split", "decode", "hex", "tolist", "item", "sum", "mean",
+            "min", "max", "any", "all"}
 
 
 class Const:
@@ -89,6 +96,7 @@ class Many:
         return Many(self.table, self.link, self.parents[at], self.path)
 
 
+LISTS = "a list or dict in a cell, used by a function or method that could change it"
 BLOCK = 16_384  # rows
 _COUNT = np.arange(2 * BLOCK)
 _COUNT.setflags(write=False)
@@ -161,6 +169,7 @@ class Run:
 
     one_by_one = False  # did any step need `each`?
     in_blocks = True
+    refused = False  # did a helper want a list or dict from a cell? It may have caught the Bail
 
     def go(self, rows: np.ndarray) -> Column:
         """Run the rule in blocks of rows whose arrays fit in the processor's cache.
@@ -182,6 +191,8 @@ class Run:
             pieces += [(range(done, end) if at is frame.everyone else at + done, value)
                        for at, value in self.out]
             done = end
+        if self.refused:
+            raise Bail(LISTS)
         self.out = pieces
         column = scatter(pieces, len(rows))
         if column.mixed and not type_is_certain(column) and not any(
@@ -210,18 +221,26 @@ class Run:
             self.out.append((at, plain(value)))
             return at[:0]
         if isinstance(node, ast.If):
-            test = self.truth(self.eval(node.test, frame, at), len(at))
-            yes, no = np.flatnonzero(test), np.flatnonzero(~test)  # much faster than at[test]
-            if at is not frame.everyone:
-                yes, no = at[yes], at[no]
-            left = self.block(node.body, frame, yes)
-            right = self.block(node.orelse, frame, no)
-            if len(left) + len(right) == frame.n:
+            left = []
+            while True:  # `elif` is an `if` alone in the `else`: hundreds must not fill the stack
+                test = self.truth(self.eval(node.test, frame, at), len(at))
+                yes, no = np.flatnonzero(test), np.flatnonzero(~test)  # much faster than at[test]
+                if at is not frame.everyone:
+                    yes, no = at[yes], at[no]
+                left.append(self.block(node.body, frame, yes))
+                at = no
+                if not len(at) or len(node.orelse) != 1 or not isinstance(node.orelse[0], ast.If):
+                    left.append(self.block(node.orelse, frame, at))
+                    break
+                node = node.orelse[0]
+            left = [rows for rows in left if len(rows)]
+            if sum(map(len, left)) == frame.n:
                 return frame.everyone
-            if not len(left) or not len(right):
-                return left if len(left) else right
+            if len(left) < 2:
+                return left[0] if left else at[:0]
             here = np.zeros(frame.n, dtype=bool)
-            here[left] = here[right] = True
+            for rows in left:
+                here[rows] = True
             return np.flatnonzero(here)
         if isinstance(node, ast.Assign):
             value = self.eval(node.value, frame, at)
@@ -339,9 +358,16 @@ class Run:
             return Column(-data if fn is op.neg else data, mixed=mixed)
         return self.each(fn, [value], len(at))
 
-    def on_BinOp(self, node: ast.BinOp, frame: Frame, at: np.ndarray) -> Any:
-        return self.binary(_BINARY[type(node.op)], self.eval(node.left, frame, at),
-                           self.eval(node.right, frame, at), len(at))
+    def on_BinOp(self, node: ast.expr, frame: Frame, at: np.ndarray) -> Any:
+        steps = []
+        while isinstance(node, ast.BinOp):  # `a + b + c + ...` is nested to the left
+            steps.append(node)
+            node = node.left
+        value = self.eval(node, frame, at)
+        for step in reversed(steps):
+            value = self.binary(_BINARY[type(step.op)], value, self.eval(step.right, frame, at),
+                                len(at))
+        return value
 
     def on_BoolOp(self, node: ast.BoolOp, frame: Frame, at: np.ndarray) -> Any:
         """`and` / `or` return one of their operands, and stop early on every row."""
@@ -399,6 +425,9 @@ class Run:
                     raise Bail("a call on a record")
                 args, names = self.arguments(node, frame, at)
                 name = node.func.attr
+                if (name not in _READING or names) if owner.has_lists else (
+                        owner.kind == "O" and owner.uniform is not str and _has_lists(args)):
+                    raise Bail(LISTS)
                 if not names and all(isinstance(a, Const) for a in args):
                     return self.each(op.methodcaller(name, *(a.value for a in args)), [owner],
                                      len(at))
@@ -411,6 +440,9 @@ class Run:
                 raise Bail("a function that changes from row to row")
             fn = target.value
         args, names = self.arguments(node, frame, at)
+        if _has_lists(args) and not all(map(_only_reads, [
+                fn, *(a.value for a in args if isinstance(a, Const) and callable(a.value))])):
+            raise Bail(LISTS)
         if not names:
             fast = _known(fn)
             if fast is not None:
@@ -513,9 +545,14 @@ class Run:
                            "0.5. Write 0.0")
             return value.tolist()
         view = View(value.table, value.path, self.note, bulk=n * 8 >= len(value.table))
+        view.refuse = self.refuse
         if isinstance(value, Rows):
             return [Record(view, r) if r >= 0 else None for r in value.rows.tolist()]
         return [Records(view, value.link.children(p)) for p in value.parents.tolist()]
+
+    def refuse(self) -> None:
+        self.refused = True
+        raise Bail(LISTS)
 
     def each(self, fn: Callable, values: list, n: int) -> Column:
         """Call `fn` once per position, on ordinary Python values. Slowish but always exact."""
@@ -669,6 +706,14 @@ def _literal(node: ast.expr) -> Const | None:
         inside = value.values() if isinstance(value, dict) else value
         return None if any(map(is_mutable, inside)) else Const(value)
     return None
+
+
+def _has_lists(values: list) -> bool:
+    return any(isinstance(v, Column) and v.has_lists for v in values)
+
+
+def _only_reads(fn: Any) -> bool:
+    return _in(fn, _READERS) or isinstance(getattr(fn, "__self__", None), (str, bytes))
 
 
 def _holds_mutable(value: Column) -> bool:

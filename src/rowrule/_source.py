@@ -59,6 +59,8 @@ class Rule:
             self.tree, self.lines = _verified_tree(fn)
         except _NoSource as err:
             self.slow = str(err)
+        except RecursionError:
+            self.slow = TOO_DEEP
         else:
             self.slow = _unsupported(self.tree)
             self._refuse_identity()
@@ -115,10 +117,9 @@ class Rule:
     def refresh(self) -> None:
         """Read the source again if a reloader gave the function new code."""
         if self.fn.__code__ is not self.code:
-            fn, name = self.fn, self.name
-            self.__dict__.clear()
-            self.__init__(fn)
-            self.name = name
+            new = Rule(self.fn)
+            new.name = self.name
+            self.__dict__ = new.__dict__  # in one step: a fork in another thread has this rule too
 
     def text(self, node: ast.AST) -> str:
         """Source of a node on one line, as the user wrote it if it was on one line there."""
@@ -143,6 +144,7 @@ class Rule:
                                   self.fn.__defaults__, cells)
 
 
+TOO_DEEP = "its code is nested too deeply"
 _GONE = object()
 
 
@@ -166,6 +168,37 @@ def _global_names(code: types.CodeType) -> tuple[str, ...]:
         if isinstance(inner, types.CodeType):
             names.update(_global_names(inner))
     return tuple(sorted(names))
+
+
+# What a dict, list, set, deque or array has to change itself, and other ways to change things.
+_CHANGERS = {"append", "appendleft", "extend", "extendleft", "insert", "remove", "pop", "popleft",
+             "popitem", "clear", "sort", "reverse", "rotate", "update", "setdefault", "add",
+             "discard", "difference_update", "intersection_update", "symmetric_difference_update",
+             "subtract", "fill", "put", "itemset", "resize", "partition", "heappush", "heappop",
+             "heapify", "insort", "insort_left", "insort_right", "shuffle"}
+_ANYTHING = {"setattr", "delattr", "globals", "vars", "__dict__", "exec", "eval"}
+
+
+@functools.lru_cache(maxsize=4096)
+def _writes(code: types.CodeType) -> tuple[frozenset[str], bool]:
+    """The names outside itself that this code can set, and if it can change what is in a dict
+    or list."""
+    names, inside = set(), False
+    for i in dis.get_instructions(code):
+        if i.opname in ("STORE_SUBSCR", "DELETE_SUBSCR", "STORE_SLICE"):
+            inside = True
+        elif i.opname.startswith(("STORE_", "DELETE_")) and "FAST" not in i.opname:
+            names.add(i.argval)
+        elif isinstance(i.argval, str) and i.opname.startswith("LOAD_"):
+            inside |= i.argval in _CHANGERS
+            if i.argval in _ANYTHING:
+                names.add("*")
+    for inner in code.co_consts:
+        if isinstance(inner, types.CodeType):
+            more, too = _writes(inner)
+            names |= more
+            inside |= too
+    return frozenset(names), inside
 
 
 def _attribute_names(code: types.CodeType) -> tuple[str, ...]:
@@ -211,17 +244,26 @@ class _Itself:
 
 class _Outside:
     """Follows a rule to the globals, attributes and helpers it can reach. `found` has
-    (where to look, name, what was there) for each."""
+    (where to look, name, what was there, could the rule itself change it) for each."""
 
     def __init__(self, fn: types.FunctionType):
         self.home = fn.__module__
-        self.found: list[tuple] = []
+        found: list[tuple] = []
+        self.found = found
+        self.writes: set[str] = set()
+        self.inside = False
         self.names: dict[str, None] = {}  # every attribute name used anywhere
         self.owners: list[_Attributes] = []
         self.seen: set[int] = set()
         self.todo: list[Any] = [fn]
         while self.todo and len(self.seen) < 5000:
             self.follow(self.todo.pop())
+        self.found = [(space, name, then, self.by_itself(name, then))
+                      for space, name, then in found]
+
+    def by_itself(self, name: str, then: Any) -> bool:
+        """For example a counter, or a dict that is used as a cache."""
+        return name in self.writes or "*" in self.writes or self.inside and _is_box(then)
 
     def note(self, space: Any, name: str) -> None:
         value = space.get(name, _GONE)
@@ -258,6 +300,9 @@ class _Outside:
         self.found += [(parts, name, _snapshot(getattr(fn, name)))
                        for name in ("__code__", "__defaults__", "__kwdefaults__")]
         self.todo += [*(fn.__defaults__ or ()), *(fn.__kwdefaults__ or {}).values()]
+        names, inside = _writes(fn.__code__)
+        self.writes |= names
+        self.inside |= inside
         for name in _global_names(fn.__code__):
             self.note(fn.__globals__, name)
         for name, cell in zip(fn.__code__.co_freevars, fn.__closure__ or ()):
@@ -307,6 +352,10 @@ class _Box:
         self.kind, self.items = kind, items
 
 
+def _is_box(value: Any) -> bool:
+    return isinstance(value, (_Box, np.ndarray, *_BOXES))
+
+
 def _items(value: Any) -> list:
     if isinstance(value, dict):
         return [*value.keys(), *value.values()]
@@ -347,12 +396,25 @@ def _matches(now: Any, then: Any) -> bool:
 
 def unchanged(outside: list[tuple]) -> bool:
     """False if a value from outside that a rule used is now another value."""
-    return all(_matches(space.get(name, _GONE), then) for space, name, then in outside)
+    return all(_matches(space.get(name, _GONE), then) for space, name, then, _ in outside)
 
 
-def settled(outside: list[tuple]) -> list[tuple]:
-    """Leave out what the rule itself changed while it ran, such as a cache or a counter."""
-    return [entry for entry in outside if unchanged([entry])]
+def settled(outside: list[tuple], last_try: bool = True) -> list[tuple] | None:
+    """After a calculation. Leave out what the rule itself changed, such as a cache or a counter.
+
+    None if another thread changed something meanwhile: some rows may have the old value and
+    some the new one, so calculate again. After the last try the old value is kept, and then
+    the next read sees that it has changed.
+    """
+    out = []
+    for entry in outside:
+        if unchanged([entry]):
+            out.append(entry)
+        elif not entry[3]:
+            if not last_try:
+                return None
+            out.append(entry)
+    return out
 
 
 def _validate(fn: Any) -> None:
@@ -523,6 +585,8 @@ def _unsupported(tree: ast.FunctionDef) -> str | None:
 
 def _walk(nodes: list) -> Any:
     """Parents before children, in source order."""
-    for node in nodes:
+    todo = nodes[::-1]
+    while todo:
+        node = todo.pop()
         yield node
-        yield from _walk(list(ast.iter_child_nodes(node)))
+        todo += [*ast.iter_child_nodes(node)][::-1]

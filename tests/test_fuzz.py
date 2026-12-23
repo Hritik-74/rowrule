@@ -4,6 +4,7 @@ import os
 import warnings
 
 import fuzz
+import fuzz_lists
 import fuzz_tables
 import pytest
 
@@ -26,6 +27,16 @@ def test_random_programs(part):
             ran_fast += fast
             assert not problem, problem
     assert ran_fast > count / 3
+
+
+@pytest.mark.parametrize("part", range(4))
+def test_random_rules_that_change_lists(part):
+    count = int(os.environ.get("ROWRULE_FUZZ", "60"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for i in range(count):
+            wrong, _ = fuzz_lists.run(700_000_000 + part * 1_000_000 + i)
+            assert not wrong, wrong[0]
 
 
 @pytest.mark.parametrize("part", range(4))

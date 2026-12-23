@@ -37,6 +37,7 @@ jobs:
       # New random programs and tables on every run, compared with plain Python.
       - run: python tests/fuzz.py --programs 2000 --seed ${{ github.run_number }}
       - run: python tests/fuzz_tables.py --worlds 200 --seed ${{ github.run_number }}
+      - run: python tests/fuzz_lists.py --programs 1000 --seed ${{ github.run_number }}
       - run: python examples/pricing.py
       - run: python examples/loans.py
       - run: python examples/payroll.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import functools
 import linecache
 import os
 import random
@@ -11,7 +12,7 @@ import sys
 import threading
 import warnings
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -34,8 +35,8 @@ from ._columns import (
 from ._engine import Run
 from ._errors import CycleError, RuleError, SlowRuleWarning, UnknownField
 from ._explain import Why, explain, fail_again
-from ._records import Failure, Record, View, is_own_recursion, run_records
-from ._source import Rule, settled, unchanged
+from ._records import Failure, Record, View, in_one_rule, is_own_recursion, run_records
+from ._source import TOO_DEEP, Rule, settled, unchanged
 
 SMALL = 50  # up to this many rows, calling the function directly is quicker
 _ALL = "all"  # marks a rule whose every row must be recalculated
@@ -140,7 +141,11 @@ class Group:
             _warn(*self.warnings.pop(0))
 
     def split(self) -> None:
-        """Hand the tables over to new groups, one for each set of tables that touch each other."""
+        """Hand the tables over to new groups, one for each set of tables that touch each other.
+
+        They all have the lock of this group. Whoever calls this holds it, so no other thread
+        sees the tables while some have moved and some have not.
+        """
         left, groups = dict(self.tables), []
         while left:
             part, todo = set(), [next(iter(left))]
@@ -151,6 +156,7 @@ class Group:
                     todo += [p.target for p in self.links.values() if p.source == name]
                     todo += [p.source for p in self.links.values() if p.target == name]
             group = Group()
+            group.lock = self.lock
             group.tables = {name: left.pop(name) for name in part}
             group.links = {k: p for k, p in self.links.items() if p.source in part}
             groups.append(group)
@@ -274,6 +280,22 @@ def _check_name(key: Any) -> None:
         raise ValueError(f"Python uses names like {key!r} itself. Rename the column")
 
 
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def _alone(method: _Method) -> _Method:
+    """One thread at a time: the whole method runs with the lock of the table's group, so what
+    it looks at first is still true when it makes its change."""
+    @functools.wraps(method)
+    def run(self: Table, /, *args: Any, **named: Any) -> Any:
+        while True:
+            group = self._group
+            with group.lock:
+                if group is self._group:  # no link() or unlink() while this thread was waiting
+                    return method(self, *args, **named)
+    return run  # type: ignore[return-value]
+
+
 class Table:
     """Input columns plus rules. Calculated columns are always up to date.
 
@@ -353,6 +375,7 @@ class Table:
             raise AttributeError(f"use table[{name!r}] = ... to change a column")
         object.__setattr__(self, name, value)
 
+    @_alone
     def to_pandas(self, errors: str = "raise") -> Any:
         """All columns, inputs and rules, as a new DataFrame with the original index.
 
@@ -363,8 +386,7 @@ class Table:
         if errors not in ("raise", "missing"):
             raise ValueError(f"errors must be 'raise' or 'missing', not {errors!r}")
         index = None if self._index is None else self._index.copy()
-        with self._group.lock:
-            columns = {name: self._ready(name, errors == "raise") for name in self.fields}
+        columns = {name: self._ready(name, errors == "raise") for name in self.fields}
         return pd.DataFrame({name: _to_series(column, index, pd)
                              for name, column in columns.items()}, index=index)
 
@@ -373,6 +395,7 @@ class Table:
         failures = self._ready(field, strict=False).errors or {}
         return {row: failures[row].error for row in sorted(failures)}
 
+    @_alone
     def find(self, /, **equals: Any) -> int:
         """The position of the one row with these values: `orders.find(order_id=1042)`."""
         if not equals:
@@ -395,6 +418,7 @@ class Table:
             raise LookupError(f"{len(hits)} rows of {self._name!r} have {text}; expected exactly 1")
         return hits[0]
 
+    @_alone
     def position(self, label: Any) -> Any:
         """The position of the row with this pandas index label. For a list of labels, an array
         of positions: `orders.set(orders.position(["A-1", "A-7"]), "total", 0)`."""
@@ -459,7 +483,8 @@ class Table:
             plan = LinkPlan(name, self._name, target._name, here, there, back)
             plan.get(group)  # a bad key raises here, before anything has changed
             group.links[self._name, name] = plan
-            group.split()
+            with group.lock:
+                group.split()
         group.emit_warnings()
 
     def unlink(self, name: str) -> None:
@@ -471,7 +496,8 @@ class Table:
                     group = Group()
                     group.tables = dict(self._group.tables)
                     group.links = {k: p for k, p in links.items() if k != key}
-                    group.split()
+                    with group.lock:
+                        group.split()
                     return
         raise self._unknown(name)
 
@@ -524,25 +550,25 @@ class Table:
 
     # -- calculating ---------------------------------------------------------------------
 
+    @_alone
     def _ready(self, name: str, strict: bool = True) -> Column:
         """A column for the user: everything it depends on is up to date."""
         if name not in self:
             raise self._unknown(name)
         group = self._group
-        with group.lock:
-            self._notice_globals()
-            outer = group.circles
-            try:
-                if outer is None:
-                    group.circles = {}
-                for t, rule in self._deep_order(name):
-                    try:
-                        t._column(rule)
-                    except CycleError:
-                        pass  # the loop may be in a branch that no row takes
-                column = self._column(name)
-            finally:
-                group.circles = outer
+        self._notice_globals()
+        outer = group.circles
+        try:
+            if outer is None:
+                group.circles = {}
+            for t, rule in self._deep_order(name):
+                try:
+                    t._column(rule)
+                except CycleError:
+                    pass  # the loop may be in a branch that no row takes
+            column = self._column(name)
+        finally:
+            group.circles = outer
         self._group.emit_warnings()
         if strict and column.errors:
             raise self._rule_error(name, sorted(column.errors), column.errors)
@@ -635,17 +661,24 @@ class Table:
             except CycleError:  # through something that this rule may not read any more
                 old = None
         if old is not None and old.dirty is not _ALL and not len(old.dirty):
-            return State(old.column, old.reads, settled(old.outside))
-        if old is not None and old.dirty is not _ALL and len(old.dirty) * 2 <= self._size:
+            outside = settled(old.outside, last_try=False)
+            if outside is not None:
+                return State(old.column, old.reads, outside)
+        elif old is not None and old.dirty is not _ALL and len(old.dirty) * 2 <= self._size:
             part, reads = self._run(rule, old.dirty)
-            column = _patch(old.column, old.dirty, part)
-            if column is not None:
-                return State(column.freeze(), old.reads | reads, settled(old.outside))
-        outside = rule.outside()
-        column, reads = self._run(rule, np.arange(self._size))
+            outside = settled(old.outside, last_try=False)
+            patched = None if outside is None else _patch(old.column, old.dirty, part)
+            if outside is not None and patched is not None:
+                return State(patched.freeze(), old.reads | reads, outside)
+        for last_try in (False, True):
+            before = rule.outside()
+            column, reads = self._run(rule, np.arange(self._size))
+            outside = settled(before, last_try)
+            if outside is not None:  # else another thread changed a global in the middle
+                break
         if not column.errors:
             self._warn_misspelled(rule)
-        return State(column.freeze(), reads, settled(outside))
+        return State(column.freeze(), reads, outside or [])
 
     def _run(self, rule: Rule, rows: np.ndarray) -> tuple[Column, frozenset]:
         reads: set = set()
@@ -664,9 +697,12 @@ class Table:
             except (CycleError, MemoryError):
                 raise
             except Exception as err:
-                if isinstance(err, RecursionError) and not is_own_recursion(err):
+                if not isinstance(err, RecursionError) or is_own_recursion(err):
+                    reason = str(err) if isinstance(err, Bail) else f"{type(err).__name__}: {err}"
+                elif in_one_rule(err):
+                    reason = TOO_DEEP
+                else:
                     raise
-                reason = str(err) if isinstance(err, Bail) else f"{type(err).__name__}: {err}"
             else:
                 self._notes[rule.name] = _PARTLY if run.one_by_one else ""
                 return column, frozenset(reads)
@@ -749,6 +785,7 @@ class Table:
     def __setitem__(self, name: str, value: Any) -> None:
         self.set(slice(None), name, value)
 
+    @_alone
     def set(self, rows: Any, field: str, value: Any) -> None:
         """Change an input column on some rows: `orders.set(5, "total", 900)`.
 
@@ -772,26 +809,25 @@ class Table:
         new = self._values(field, value, at, listed, whole)
         if not len(at):
             return
-        with self._group.lock:
-            old, changed = self._inputs[field], at
-            if whole and listed:
-                merged, changed = new, None  # a whole new column, of any type
-            else:
-                _check_type(field, old, new)
-                merged = _patch(old, at, _adapted(new, old.kind))
-                if merged is None or merged.kind != old.kind:
-                    # The column gets a new type, so every row looks different to a rule.
-                    values = old.tolist()
-                    for row, item in zip(at.tolist(), new.tolist()):
-                        values[row] = item
-                    merged, changed = from_list(values), None
-                merged.dtype = old.dtype
-            try:
-                self._replace_inputs({field: merged})
-                self._stale(field, changed)
-            except BaseException:  # even Ctrl-C must not leave old results looking up to date
-                self._forget()
-                raise
+        old, changed = self._inputs[field], at
+        if whole and listed:
+            merged, changed = new, None  # a whole new column, of any type
+        else:
+            _check_type(field, old, new)
+            merged = _patch(old, at, _adapted(new, old.kind))
+            if merged is None or merged.kind != old.kind:
+                # The column gets a new type, so every row looks different to a rule.
+                values = old.tolist()
+                for row, item in zip(at.tolist(), new.tolist()):
+                    values[row] = item
+                merged, changed = from_list(values), None
+            merged.dtype = old.dtype
+        try:
+            self._replace_inputs({field: merged})
+            self._stale(field, changed)
+        except BaseException:  # even Ctrl-C must not leave old results looking up to date
+            self._forget()
+            raise
 
     def _values(self, field: str, value: Any, at: np.ndarray, listed: bool, whole: bool) -> Column:
         """What the user gave for these rows: a list of values, or one value for all of them."""
@@ -804,6 +840,7 @@ class Table:
             self._check_same_index(f"the Series for {field!r}", value.index, None if whole else at)
         return new
 
+    @_alone
     def add(self, /, *new: Any, **columns: Any) -> None:
         """Add rules and input columns: `orders.add(tax, region=["N", "S", "N"])`.
 
@@ -832,38 +869,37 @@ class Table:
                         raise ValueError(f"two rules are named {rule.name!r}")
                     rules[rule.name] = rule
         given += columns.items()
-        with self._group.lock:
-            everyone = np.arange(self._size)
-            inputs: dict[str, Column] = {}
-            for name, value in given:
-                _check_name(name)
-                if name in self._inputs:
-                    raise ValueError(f"table {self._name!r} already has a column {name!r}. "
-                                     f"To change it, use table[{name!r}] = ...")
-                if name in inputs:
-                    raise ValueError(f"two columns are named {name!r}")
-                if name in rules:
-                    raise ValueError(f"{name!r} is both a column and a rule. Rename one of them")
-                self._check_unused(name, self._group)
-                column = self._values(name, value, everyone, _is_list(value), True)
-                column.mixed = False
-                inputs[name] = column.freeze()
-            unknown = [name for name in rules if name not in self._rules]
-            for name in unknown:
-                self._check_unused(name, self._group)
-            before = self._inputs, dict(self._rules)
-            try:
-                if inputs or unknown:
-                    # Any rule may have looked for this name before and not found it, for example
-                    # with getattr(o, "region", None).
-                    self._forget()
-                    self._inputs = {**self._inputs, **inputs}
-                for name, rule in rules.items():
-                    self._put(name, rule)
-            except BaseException:  # Ctrl-C: all of it, or nothing
-                self._inputs, self._rules = before
+        everyone = np.arange(self._size)
+        inputs: dict[str, Column] = {}
+        for name, value in given:
+            _check_name(name)
+            if name in self._inputs:
+                raise ValueError(f"table {self._name!r} already has a column {name!r}. "
+                                 f"To change it, use table[{name!r}] = ...")
+            if name in inputs:
+                raise ValueError(f"two columns are named {name!r}")
+            if name in rules:
+                raise ValueError(f"{name!r} is both a column and a rule. Rename one of them")
+            self._check_unused(name, self._group)
+            column = self._values(name, value, everyone, _is_list(value), True)
+            column.mixed = False
+            inputs[name] = column.freeze()
+        unknown = [name for name in rules if name not in self._rules]
+        for name in unknown:
+            self._check_unused(name, self._group)
+        before = self._inputs, dict(self._rules)
+        try:
+            if inputs or unknown:
+                # Any rule may have looked for this name before and not found it, for example
+                # with getattr(o, "region", None).
                 self._forget()
-                raise
+                self._inputs = {**self._inputs, **inputs}
+            for name, rule in rules.items():
+                self._put(name, rule)
+        except BaseException:  # Ctrl-C: all of it, or nothing
+            self._inputs, self._rules = before
+            self._forget()
+            raise
 
     def _put(self, name: str, rule: Rule) -> None:
         """A new rule, or another one in the place of the old."""
@@ -873,6 +909,7 @@ class Table:
         self._rules[name] = rule
         self._stale(name, None)
 
+    @_alone
     def remove(self, rows: Any) -> None:
         """Take rows out of the table: `orders.remove(5)` or `orders.remove(orders.total == 0)`.
 
@@ -883,17 +920,17 @@ class Table:
         Everything is calculated again when it is next read, so remove many rows in one call
         rather than one by one.
         """
-        with self._group.lock:
-            at = self._positions(rows)
-            if not len(at):
-                return
-            stays = np.ones(self._size, dtype=bool)
-            stays[at] = False
-            left = np.flatnonzero(stays)
-            columns = {name: _kept(column, left) for name, column in self._inputs.items()}
-            index = None if self._index is None else self._index[left]
-            self._replace_inputs(columns, len(left), index)
+        at = self._positions(rows)
+        if not len(at):
+            return
+        stays = np.ones(self._size, dtype=bool)
+        stays[at] = False
+        left = np.flatnonzero(stays)
+        columns = {name: _kept(column, left) for name, column in self._inputs.items()}
+        index = None if self._index is None else self._index[left]
+        self._replace_inputs(columns, len(left), index)
 
+    @_alone
     def append(self, rows: Any, index: Any = None) -> None:
         """Add rows at the end: one dict, a list of dicts, a dict of columns or a DataFrame.
 
@@ -903,9 +940,8 @@ class Table:
         Columns you leave out become missing values. Everything is calculated again when it is
         next read, so add many rows in one call rather than one by one.
         """
-        if isinstance(rows, dict) and not any(isinstance(v, (list, tuple, np.ndarray))
-                                              or hasattr(v, "array") for v in rows.values()):
-            rows = [rows]
+        if isinstance(rows, dict) and not all(map(_is_column, rows.values())):
+            rows = [rows]  # also {"id": 7, "tags": ["new"]}: one row with a list in a cell
         if isinstance(rows, (list, tuple)) and not rows:
             return
         columns, labels = _read(rows)
@@ -917,15 +953,14 @@ class Table:
         size = len(next(iter(columns.values())))
         if not size:
             return
-        with self._group.lock:
-            merged = {}
-            for name, old in self._inputs.items():
-                new = columns.get(name) or all_missing(size)
-                _check_type(name, old, new)
-                merged[name] = _joined(old, _adapted(new, old.kind), new)
-            if self._index is not None or index is not None:
-                index = self._extended_index(size, labels, index)
-            self._replace_inputs(merged, self._size + size, index)
+        merged = {}
+        for name, old in self._inputs.items():
+            new = columns.get(name) or all_missing(size)
+            _check_type(name, old, new)
+            merged[name] = _joined(old, _adapted(new, old.kind), new)
+        if self._index is not None or index is not None:
+            index = self._extended_index(size, labels, index)
+        self._replace_inputs(merged, self._size + size, index)
 
     def _extended_index(self, size: int, labels: Any, given: Any) -> Any:
         import pandas as pd
@@ -1086,6 +1121,7 @@ class Table:
                 t._states[name] = State(state.column, state.reads, state.outside, dirty)
                 todo.append((t._name, name, fresh))
 
+    @_alone
     def fork(self, /, **rules: Callable[[Any], Any]) -> Table:
         """A what-if copy. Nothing done to the copy changes the original, or the reverse.
 
@@ -1108,16 +1144,15 @@ class Table:
                 raise UnknownField(
                     f"table {self._name!r} has no rule {name!r} to replace. {hint}")
         old = self._group
-        with old.lock:
-            group = Group()
-            group.links = dict(old.links)
-            for name, t in old.tables.items():
-                copy = object.__new__(Table)
-                copy.__dict__.update(t.__dict__)
-                copy._rules, copy._states = dict(t._rules), dict(t._states)
-                copy._notes, copy._warned = dict(t._notes), set(t._warned)
-                copy._group = group
-                group.tables[name] = copy
+        group = Group()
+        group.links = dict(old.links)
+        for name, t in old.tables.items():
+            copy = object.__new__(Table)
+            copy.__dict__.update(t.__dict__)
+            copy._rules, copy._states = dict(t._rules), dict(t._states)
+            copy._notes, copy._warned = dict(t._notes), set(t._warned)
+            copy._group = group
+            group.tables[name] = copy
         mine = group.tables[self._name]
         for name, fn in rules.items():
             rule = Rule(fn)
@@ -1135,14 +1170,15 @@ class Table:
         raise TypeError("a rowrule table cannot be pickled. Save table.to_pandas() instead, and "
                         "build the table again from it")
 
+    @_alone
     def recalculate(self) -> None:
         """Forget all results. Needed only if a rule depends on something rowrule cannot see
         change, such as an attribute of an object of yours."""
-        with self._group.lock:
-            self._forget()
+        self._forget()
 
     # -- trust ---------------------------------------------------------------------------
 
+    @_alone
     def why(self, row: int, field: str) -> Why:
         """Explain one value: what was read, which branches were taken, and each step."""
         if isinstance(row, bool) or not isinstance(row, (int, np.integer)):
@@ -1151,20 +1187,19 @@ class Table:
         if field not in self:
             raise self._unknown(field)
         at = int(self._positions(int(row))[0])
-        with self._group.lock:
-            column = self._ready(field, strict=False)
-            if column.errors and at in column.errors:
-                raise self._rule_error(field, [at], column.errors)
-            return explain(self, at, field)
+        column = self._ready(field, strict=False)
+        if column.errors and at in column.errors:
+            raise self._rule_error(field, [at], column.errors)
+        return explain(self, at, field)
 
+    @_alone
     def check(self, rows: int = 1000, seed: int = 0) -> Check:
         """Compare calculated values with plain Python on a random sample of rows.
 
         The original functions are called directly, also for the rules they depend on, so
         nothing from the column engine is trusted. `if not orders.check(): ...`
         """
-        with self._group.lock:
-            return self._check(rows, seed)
+        return self._check(rows, seed)
 
     def _check(self, rows: int, seed: int) -> Check:
         n = self._size
@@ -1206,6 +1241,7 @@ class Table:
                          if not path and field in self._rules]
         return list(order)
 
+    @_alone
     def speed(self) -> Report:
         """How each rule runs: over whole columns, or row by row and why."""
         lines = []
@@ -1228,8 +1264,12 @@ class Table:
             try:
                 if self._size and self._engine != "python":
                     run.go(np.arange(self._size))
-            except (CycleError, MemoryError, RecursionError):
+            except (CycleError, MemoryError):
                 raise
+            except RecursionError as err:
+                if not in_one_rule(err):
+                    raise
+                return TOO_DEEP
             except Exception as err:
                 return str(err) if isinstance(err, Bail) else f"{type(err).__name__}: {err}"
         return _PARTLY if run.one_by_one else ""
@@ -1252,9 +1292,11 @@ class _Oracle(View):
             return super().field(name)
         fn, column = table._rules[name].fn, table._column(name)
 
-        def get(row: int) -> Any:
+        def calculated(row: int) -> Any:
             key = (table._name, name, row)
             if key not in self.memo:
+                outer = dict(self.copies)  # the rule that reads this has its own lists
+                self.copies.clear()
                 try:
                     value = fn(Record(self, row))
                     if type(value) not in (float, int, bool, str):
@@ -1268,11 +1310,13 @@ class _Oracle(View):
                     self.memo[key] = (value, None)
                 except Exception as err:
                     self.memo[key] = (None, err)
+                self.copies.clear()
+                self.copies.update(outer)
             value, error = self.memo[key]
             if error is not None:
                 raise error
             return value
-        return get
+        return self.copying(name, calculated) if column.has_lists else calculated
 
 
 def _equal(a: Any, b: Any) -> bool:
@@ -1325,6 +1369,11 @@ def _is_list(value: Any) -> bool:
     """A value for each row, rather than one value."""
     return (isinstance(value, Iterable) or hasattr(value, "columns")) \
         and not isinstance(value, (str, bytes, dict)) and getattr(value, "ndim", 1) > 0
+
+
+def _is_column(value: Any) -> bool:
+    return (isinstance(value, (list, tuple, np.ndarray)) and getattr(value, "ndim", 1) > 0
+            or any(hasattr(value, name) for name in ("array", "to_list", "to_pylist")))
 
 
 def _kept(old: Column, rows: np.ndarray) -> Column:

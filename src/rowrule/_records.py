@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ._columns import Column, from_list, stored
+from ._columns import Column, from_list, own_one, stored
 from ._errors import CycleError, UnknownField
 
 if TYPE_CHECKING:
@@ -41,6 +41,10 @@ class View:
         self.getters: dict[str, Callable[[int], Any]] = {}
         self.direct = self.getters  # what records may use without calling get()
         self.passed_on: list[Failure] = []  # the failure of another rule that was just raised
+        # A rule may sort a list it finds in a cell, or take something out. So each call of a
+        # rule gets copies of its own, and gets the same copy if it reads the cell twice.
+        self.copies: dict[tuple[str, str, int], Any] = {}
+        self.refuse: Callable[[], None] | None = None  # set by the engine, which has no such calls
 
     def get(self, name: str, row: int) -> Any:
         getter = self.getters.get(name)
@@ -67,13 +71,17 @@ class View:
         target = group.tables[link.target if kind == "one" else link.source]
         view = type(self)(target, (*self.path, (kind, link.source, link.name)),
                           self.note, self.bulk)
-        view.passed_on = self.passed_on
+        view.passed_on, view.copies, view.refuse = self.passed_on, self.copies, self.refuse
         return view
 
     def field(self, name: str) -> Callable[[int], Any]:
         self.note(self.path, self.table._name, name)
         column = self.table._column(name)
         read = column.tolist().__getitem__ if self.bulk else column.item
+        if column.has_lists:
+            if self.refuse is not None:
+                self.refuse()
+            read = self.copying(name, read)
         if not column.errors:
             return read
         errors, passed_on = column.errors, self.passed_on
@@ -84,6 +92,17 @@ class View:
             passed_on[:] = [errors[row]]
             raise errors[row].error.with_traceback(None)
         return careful
+
+    def copying(self, name: str, read: Callable[[int], Any]) -> Callable[[int], Any]:
+        copies, table = self.copies, self.table._name
+
+        def copied(row: int) -> Any:
+            key = table, name, row
+            if key in copies:
+                return copies[key]
+            value = copies[key] = own_one(read(row))
+            return value
+        return copied
 
 
 def _refuse(message: str) -> Callable[[int], Any]:
@@ -179,6 +198,17 @@ def holds_record(value: Any) -> bool:
     return type(value) in (Record, Records)
 
 
+def in_one_rule(error: BaseException) -> bool:
+    """Was it the nesting inside one rule that filled the stack, and not a chain of rules?"""
+    step = error.__traceback__
+    while step is not None:
+        code = step.tb_frame.f_code
+        if code.co_name == "_column" and code.co_filename.startswith(_HERE):
+            return False
+        step = step.tb_next
+    return True
+
+
 def is_own_recursion(error: BaseException) -> bool:
     """Did the user's own function call itself without end? Otherwise it is rowrule, or the code
     that called it, that ran out of stack, which says nothing about this row."""
@@ -193,9 +223,11 @@ def run_records(rule: Rule, table: Table, rows: np.ndarray,
                 note: Callable[[Path, str, str], None]) -> Column:
     """Call the original function once per row. Failing rows are collected, not hidden."""
     view = View(table, (), note, bulk=len(rows) * 8 >= len(table))
-    fn, out = rule.fn, []
+    fn, copies, out = rule.fn, view.copies, []
     errors: dict[int, Failure] = {}
     for row in rows.tolist():
+        if copies:
+            copies.clear()
         try:
             value = fn(Record(view, row))
             if type(value) not in _PLAIN and holds_record(value):
