@@ -109,10 +109,22 @@ Run it yourself: `python examples/compare.py`.
 - **Take rowrule if the rules are Python**, and you want to explain single results, try changes,
   or link tables, without writing that part yourself.
 
-Every answer that differs is exactly half a cent on paper, such as 6400.585. A float cannot hold
-that number, so Python's `round` and the others end up on different sides, and none of them is
-always the one you would get on paper. If your rules must round half a cent up, count in whole cents
-or use `decimal.Decimal`. rowrule runs both, `Decimal` at about the speed of a plain loop.
+**About the answers that differ.** They are all rows where the exact amount ends in half a cent,
+such as 6400.585. A float cannot hold that number, so Python, NumPy, Numba and pandas sometimes round
+it up and sometimes down. ZEN counts in decimals and always rounds half a cent up, as on paper. If
+your rules need that too, count in whole cents or use `decimal.Decimal`. rowrule runs both,
+`Decimal` at about the speed of a plain loop:
+
+```python
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def net(o):
+    return (o.price * Decimal("0.85")).quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+rr.table({"price": [Decimal("7530.10")]}, [net])["net"]     # Decimal('6400.59'), not 6400.58
+```
 
 ## Tables
 

@@ -225,7 +225,8 @@ def test_add_refuses_and_changes_nothing():
         (lambda: orders.add(fresh, a=1, b=[1, 2]), ValueError, "'b': 2 values for 4 rows"),
         (lambda: orders.add(silent, a=1), TypeError, "never returns a value"),
         (lambda: orders.add("total"), TypeError, "add() takes rules"),
-        (lambda: orders.add([1, 2]), TypeError, "give its name"),
+        (lambda: orders.add([1, 2]), TypeError, "not int. For a column, give its name"),
+        (lambda: orders.add(np.arange(4)), TypeError, "not ndarray. For a column"),
         (lambda: orders.add({2024: 1}), TypeError, "must be text, not 2024"),
         (lambda: orders.add(__class__=1), ValueError, "Python uses names like"),
     ]:

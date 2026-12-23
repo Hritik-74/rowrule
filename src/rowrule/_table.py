@@ -783,7 +783,8 @@ class Table:
             else:
                 for fn in item if isinstance(item, (list, tuple)) else [item]:
                     if not callable(fn):
-                        raise TypeError(f"add() takes rules (functions) and columns, not {fn!r}. "
+                        what = repr(fn) if isinstance(fn, str) else type(fn).__name__
+                        raise TypeError(f"add() takes rules (functions) and columns, not {what}. "
                                         "For a column, give its name: add(region=[...])")
                     rule = Rule(fn)
                     if rule.name in rules:
