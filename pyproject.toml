@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rowrule"
+version = "0.1.0"
+description = "Write a rule for one record in plain Python. Run it on every row, ask why, and try what-if."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+keywords = ["rules", "business-rules", "pandas", "vectorize", "what-if", "explain"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/Hritik-74/rowrule"
+Issues = "https://github.com/Hritik-74/rowrule/issues"
+
+[project.optional-dependencies]
+pandas = ["pandas>=2.0"]
+test = ["pytest>=8", "pandas>=2.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rowrule"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "examples", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = ["error"]

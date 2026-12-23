@@ -1,0 +1,217 @@
+"""One record at a time: the object a rule receives, and the loop that runs the original
+function on every row. This path defines the right answer; the column engine must match it.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from ._columns import Column, from_list, stored
+from ._errors import CycleError, UnknownField
+
+if TYPE_CHECKING:
+    from ._source import Rule
+    from ._table import Table
+
+_HERE = os.path.dirname(__file__)
+_PLAIN = {bool, int, float, str, type(None)}
+Path = tuple  # steps taken through links to get from the rule's own row to another table
+
+
+class Failure:
+    """An exception raised by a rule, and where. A rule that reads the value fails with the
+    same exception, exactly as if it had called the other rule itself."""
+
+    __slots__ = ("error", "table", "rule", "row")
+
+    def __init__(self, error: BaseException, table: str, rule: str, row: int):
+        self.error, self.table, self.rule, self.row = error, table, rule, row
+
+
+class View:
+    """Reads fields of one table on behalf of records. Shared by all records of a run."""
+
+    def __init__(self, table: Table, path: Path, note: Callable[[Path, str, str], None],
+                 bulk: bool):
+        self.table, self.path, self.note, self.bulk = table, path, note, bulk
+        self.getters: dict[str, Callable[[int], Any]] = {}
+        self.direct = self.getters  # what records may use without calling get()
+        self.passed_on: list[Failure] = []  # the failure of another rule that was just raised
+
+    def get(self, name: str, row: int) -> Any:
+        getter = self.getters.get(name)
+        if getter is None:
+            try:
+                getter = self.make(name)
+            except UnknownField as err:
+                getter = _refuse(str(err))  # looking for similar names is slow: do it once
+            self.getters[name] = getter
+        return getter(row)
+
+    def make(self, name: str) -> Callable[[int], Any]:
+        kind, link = self.table._field(name)
+        if kind == "one":
+            view, index = self.step(kind, link), link.index
+            return lambda row: Record(view, int(index[row])) if index[row] >= 0 else None
+        if kind == "many":
+            view = self.step(kind, link)
+            return lambda row: Records(view, link.children(row))
+        return self.field(name)
+
+    def step(self, kind: str, link: Any) -> View:
+        group = self.table._group
+        target = group.tables[link.target if kind == "one" else link.source]
+        view = type(self)(target, (*self.path, (kind, link.source, link.name)),
+                          self.note, self.bulk)
+        view.passed_on = self.passed_on
+        return view
+
+    def field(self, name: str) -> Callable[[int], Any]:
+        self.note(self.path, self.table._name, name)
+        column = self.table._column(name)
+        read = column.tolist().__getitem__ if self.bulk else column.item
+        if not column.errors:
+            return read
+        errors, passed_on = column.errors, self.passed_on
+
+        def careful(row: int) -> Any:
+            if row not in errors:
+                return read(row)
+            passed_on[:] = [errors[row]]
+            raise errors[row].error.with_traceback(None)
+        return careful
+
+
+def _refuse(message: str) -> Callable[[int], Any]:
+    def refuse(row: int) -> Any:
+        raise UnknownField(message)
+    return refuse
+
+
+class Record:
+    """One row. Fields are attributes: `o.total`, or `o["any name"]`."""
+
+    __slots__ = ("__rr_view__", "__rr_row__")  # names that no column can have
+
+    def __init__(self, view: View, row: int):
+        object.__setattr__(self, "__rr_view__", view)
+        object.__setattr__(self, "__rr_row__", row)
+
+    def __getattr__(self, name: str) -> Any:
+        getter = self.__rr_view__.direct.get(name)
+        if getter is not None:
+            return getter(self.__rr_row__)
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return self.__rr_view__.get(name, self.__rr_row__)
+
+    def __getitem__(self, name: str) -> Any:
+        if not isinstance(name, str):
+            raise TypeError(f"use a field name, not {name!r}")
+        return self.__rr_view__.get(name, self.__rr_row__)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"a rule cannot change a record (tried to set {name!r}). "
+                             "Return the new value from a rule instead")
+
+    __iter__ = None
+
+    def __contains__(self, name: Any) -> bool:
+        raise TypeError("`in` does not work on a record: all rows have the same fields. "
+                        "To see if a value is there, use `o.total is not None`")
+
+    def __eq__(self, other: Any) -> bool:
+        return (isinstance(other, Record) and self.__rr_row__ == other.__rr_row__
+                and self.__rr_view__.table._name == other.__rr_view__.table._name)
+
+    def __hash__(self) -> int:
+        # A cache that outlives an edit would keep answering with old values.
+        raise TypeError("a record cannot be a dict key, a set member or an argument of a cached "
+                        "function. Use one of its fields, such as its id")
+
+    def __repr__(self) -> str:
+        view, row = self.__rr_view__, self.__rr_row__
+        table = view.table
+        values = [f"{k}={view.get(k, row)!r}" for k in list(table._inputs)[:12]]
+        return f"<{table._name} row {row}: {', '.join(values)}>"
+
+
+class Records:
+    """The rows on the other side of a link, for example `customer.orders`."""
+
+    __slots__ = ("_view", "_rows")
+
+    def __init__(self, view: View, rows: np.ndarray):
+        self._view, self._rows = view, rows.tolist()
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __iter__(self) -> Iterator[Record]:
+        view = self._view
+        return (Record(view, row) for row in self._rows)
+
+    def __getitem__(self, at: Any) -> Any:
+        if isinstance(at, slice):
+            return [Record(self._view, row) for row in self._rows[at]]
+        return Record(self._view, self._rows[at])
+
+    def __eq__(self, other: Any) -> Any:
+        if not isinstance(other, (list, Records)):
+            return NotImplemented
+        return list(self) == list(other)
+
+    __hash__ = None
+
+    def __repr__(self) -> str:
+        return f"<{len(self)} rows of {self._view.table._name}>"
+
+
+def holds_record(value: Any) -> bool:
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(map(holds_record, value))
+    if isinstance(value, dict):
+        return any(map(holds_record, value.values()))
+    return type(value) in (Record, Records)
+
+
+def is_own_recursion(error: BaseException) -> bool:
+    """Did the user's own function call itself without end? Otherwise it is rowrule, or the code
+    that called it, that ran out of stack, which says nothing about this row."""
+    step, own = error.__traceback__, 0
+    while step is not None:
+        own += not step.tb_frame.f_code.co_filename.startswith(_HERE)
+        step = step.tb_next
+    return own > 50
+
+
+def run_records(rule: Rule, table: Table, rows: np.ndarray,
+                note: Callable[[Path, str, str], None]) -> Column:
+    """Call the original function once per row. Failing rows are collected, not hidden."""
+    view = View(table, (), note, bulk=len(rows) * 8 >= len(table))
+    fn, out = rule.fn, []
+    errors: dict[int, Failure] = {}
+    for row in rows.tolist():
+        try:
+            value = fn(Record(view, row))
+            if type(value) not in _PLAIN and holds_record(value):
+                raise TypeError("a rule must return a value, not a record. "
+                                "Return one of its fields instead")
+        except (CycleError, MemoryError):
+            raise
+        except Exception as err:
+            if isinstance(err, RecursionError) and not is_own_recursion(err):
+                raise
+            if view.passed_on and view.passed_on[0].error is err:
+                errors[row] = view.passed_on[0]
+            else:  # without its traceback, which would keep every local variable alive
+                errors[row] = Failure(err.with_traceback(None), table._name, rule.name, row)
+            value = None
+        out.append(value)
+    column = stored(from_list(out))
+    column.errors = errors or None
+    return column
