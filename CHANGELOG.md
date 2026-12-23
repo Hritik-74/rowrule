@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (not released)
+## 0.2.1 (2026-12-23)
 
 Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them:
 
