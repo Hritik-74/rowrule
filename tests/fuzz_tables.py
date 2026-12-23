@@ -19,6 +19,7 @@ import fuzz
 import numpy as np
 
 import rowrule as rr
+from rowrule import _engine
 
 FIELDS = {
     "i": lambda r: r.choice([0, 1, 2, 7, -3, 40, 5, 9, r.randrange(1000)]),
@@ -243,6 +244,7 @@ def change_shape(r, w, name, step, nulls, typed, log):
 
 
 def one_round(seed: int) -> str:
+    _engine.BLOCK = (3, 10, 40, 16_384)[seed // 2 % 4]  # rows calculated at a time
     r = random.Random(seed)
     typed = r.random() < 0.35  # small tables where one edit changes the type of a whole column
     nulls = 0 if typed else r.choice([0, 0, 0.15])

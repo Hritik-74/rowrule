@@ -67,10 +67,11 @@ class Const:
 class Rows:
     """A record variable: one row of `table` per position. -1 means the link found nothing."""
 
-    __slots__ = ("table", "rows", "path")
+    __slots__ = ("table", "rows", "path", "span")
 
-    def __init__(self, table: Table, rows: np.ndarray, path: tuple):
+    def __init__(self, table: Table, rows: np.ndarray, path: tuple, span: slice | None = None):
         self.table, self.rows, self.path = table, rows, path
+        self.span = span  # the same rows, if they are one unbroken piece of the table
 
     def take(self, at: np.ndarray) -> Rows:
         return Rows(self.table, self.rows[at], self.path)
@@ -88,6 +89,15 @@ class Many:
         return Many(self.table, self.link, self.parents[at], self.path)
 
 
+BLOCK = 16_384  # rows
+_COUNT = np.arange(2 * BLOCK)
+_COUNT.setflags(write=False)
+
+
+def _counting(n: int) -> np.ndarray:
+    return _COUNT[:n] if n <= len(_COUNT) else np.arange(n)
+
+
 class Variable:
     __slots__ = ("value", "known")
 
@@ -100,7 +110,7 @@ class Frame:
 
     def __init__(self, n: int, parent: Frame | None = None, owner: np.ndarray | None = None):
         self.n, self.parent, self.owner = n, parent, owner
-        self.everyone = np.arange(n)  # recognised by identity, never by length
+        self.everyone = _counting(n)  # recognised by identity, never by length
         self.names: dict[str, Variable] = {}
 
     def read(self, name: str, at: np.ndarray) -> Any:
@@ -150,13 +160,30 @@ class Run:
         self.out: list[tuple[np.ndarray, Any]] = []
 
     one_by_one = False  # did any step need `each`?
+    in_blocks = True
 
     def go(self, rows: np.ndarray) -> Column:
-        frame = Frame(len(rows))
-        frame.names[self.rule.param] = Variable(Rows(self.table, rows, ()))
-        rest = self.block(self.rule.tree.body, frame, frame.everyone)
-        self.out.append((rest, None))  # falling off the end returns None
-        column = scatter(self.out, len(rows))
+        """Run the rule in blocks of rows whose arrays fit in the processor's cache.
+
+        If a step of the first block had to call Python for every row or every link, blocks gain
+        nothing, and the rest is done at once.
+        """
+        done, pieces = 0, []
+        whole = len(rows) == self.table._size  # `rows` has no row twice, and is in order
+        while done < len(rows):
+            end = done + BLOCK
+            if not self.in_blocks or end + BLOCK // 2 > len(rows):
+                end = len(rows)
+            frame, self.out = Frame(end - done), []
+            frame.names[self.rule.param] = Variable(
+                Rows(self.table, rows[done:end], (), slice(done, end) if whole else None))
+            rest = self.block(self.rule.tree.body, frame, frame.everyone)
+            self.out.append((rest, None))  # falling off the end returns None
+            pieces += [(range(done, end) if at is frame.everyone else at + done, value)
+                       for at, value in self.out]
+            done = end
+        self.out = pieces
+        column = scatter(pieces, len(rows))
         if column.mixed and not type_is_certain(column) and not any(
                 _surely(v, column.kind) for at, v in self.out if len(at)):
             raise Bail("a number whose type depends on the row")
@@ -183,13 +210,19 @@ class Run:
             self.out.append((at, plain(value)))
             return at[:0]
         if isinstance(node, ast.If):
-            yes = self.truth(self.eval(node.test, frame, at), len(at))
-            left = self.block(node.body, frame, at[yes])
-            right = self.block(node.orelse, frame, at[~yes])
+            test = self.truth(self.eval(node.test, frame, at), len(at))
+            yes, no = np.flatnonzero(test), np.flatnonzero(~test)  # much faster than at[test]
+            if at is not frame.everyone:
+                yes, no = at[yes], at[no]
+            left = self.block(node.body, frame, yes)
+            right = self.block(node.orelse, frame, no)
             if len(left) + len(right) == frame.n:
                 return frame.everyone
-            return np.sort(np.concatenate([left, right])) if len(left) and len(right) else (
-                left if len(left) else right)
+            if not len(left) or not len(right):
+                return left if len(left) else right
+            here = np.zeros(frame.n, dtype=bool)
+            here[left] = here[right] = True
+            return np.flatnonzero(here)
         if isinstance(node, ast.Assign):
             value = self.eval(node.value, frame, at)
             for target in node.targets:
@@ -312,7 +345,7 @@ class Run:
 
     def on_BoolOp(self, node: ast.BoolOp, frame: Frame, at: np.ndarray) -> Any:
         """`and` / `or` return one of their operands, and stop early on every row."""
-        pieces, live = [], np.arange(len(at))
+        pieces, live = [], _counting(len(at))
         for i, part in enumerate(node.values):
             value = self.eval(part, frame, at if i == 0 else at[live])
             if i == len(node.values) - 1:
@@ -320,8 +353,9 @@ class Run:
                 break
             truth = self.truth(value, len(live))
             stop = truth if isinstance(node.op, ast.Or) else ~truth
-            pieces.append((live[stop], value.take(np.flatnonzero(stop))))
-            live = live[~stop]
+            stopped = np.flatnonzero(stop)
+            pieces.append((live[stopped], value.take(stopped)))
+            live = live[np.flatnonzero(~stop)]
             if not len(live):
                 break
         return self.merge(pieces, len(at))
@@ -338,7 +372,7 @@ class Run:
     def on_Compare(self, node: ast.Compare, frame: Frame, at: np.ndarray) -> Any:
         """`a < b < c` evaluates `c` only on rows where `a < b`."""
         left = self.eval(node.left, frame, at)
-        pieces, live = [], np.arange(len(at))
+        pieces, live = [], _counting(len(at))
         for i, (sign, right_node) in enumerate(zip(node.ops, node.comparators)):
             right = (_literal(right_node) if isinstance(sign, (ast.In, ast.NotIn)) else None) \
                 or self.eval(right_node, frame, at if i == 0 else at[live])
@@ -413,6 +447,7 @@ class Run:
         if not all(isinstance(e, Const) for e in extra):
             raise Bail("a start or default value that changes from row to row")
         names = [k.arg for k in node.keywords]
+        self.in_blocks = False
         rows, owner = source.link.flatten(source.parents)
         inner = Frame(len(rows), frame, at[owner])
         inner.names[gen.target.id] = Variable(Rows(source.table, rows, source.path))
@@ -444,7 +479,7 @@ class Run:
         column = base.table._column(name)
         if column.errors:
             raise Bail(f"{name!r} failed on some rows")
-        value = column.take(base.rows)
+        value = column.take(base.rows if base.span is None else base.span)
         value.mixed = False  # a saved column has one type
         return value
 
@@ -484,7 +519,7 @@ class Run:
 
     def each(self, fn: Callable, values: list, n: int) -> Column:
         """Call `fn` once per position, on ordinary Python values. Slowish but always exact."""
-        self.one_by_one = True
+        self.one_by_one, self.in_blocks = True, False
         lists = [repeat(v.value, n) if isinstance(v, Const) else self.pylist(v, n)
                  for v in values]
         return self.collected(list(map(fn, *lists)) if lists else [fn() for _ in range(n)], n)
@@ -729,16 +764,40 @@ def _fast_round(run: Run, args: list, n: int) -> Any:
         return _whole_numbers(np.rint(x.data))
     # Python rounds the exact decimal value of a float; NumPy's round() does not (2.675).
     # Scaling is off by at most one unit in the last place, so only values that land close
-    # to a tie need Python's own round().
+    # to a tie need a closer look.
     if not np.all(np.isfinite(x.data)) or float(np.abs(x.data).max()) * 10.0**digits > 2.0**50:
         return None
-    scaled = x.data * 10.0**digits
+    scale = 10.0**digits
+    scaled = x.data * scale
     size = np.abs(scaled)
-    out = np.rint(scaled) / 10.0**digits
-    risky = np.abs(size - np.floor(size) - 0.5) <= size * 2.0**-51 + 2.0**-1000
-    for i in np.flatnonzero(risky).tolist():
-        out[i] = round(float(x.data[i]), digits)
-    return Column(out, mixed=x.mixed)
+    whole = np.rint(scaled)
+    risky = np.flatnonzero(np.abs(size - np.floor(size) - 0.5) <= size * 2.0**-51 + 2.0**-1000)
+    if len(risky):
+        whole[risky] = _round_near_tie(x.data[risky], scale, scaled[risky])
+    return Column(whole / scale, mixed=x.mixed)
+
+
+def _halves(x: Any) -> tuple[Any, Any]:
+    """Two floats of at most 26 bits each that add up to exactly `x` (Veltkamp)."""
+    big = x * 134217729.0  # 2**27 + 1
+    high = big - (big - x)
+    return high, x - high
+
+
+def _round_near_tie(x: np.ndarray, scale: float, scaled: np.ndarray) -> np.ndarray:
+    """`x * scale` rounded to a whole number as if it had no rounding error, half to even.
+
+    `scale` is a power of ten that a float holds exactly, and `scaled`, the float product, is
+    within a few units in the last place of a tie. The error of a float product is itself a
+    float (Dekker), so it can be calculated and used to see on which side of the tie `x` is.
+    """
+    (a, b), (c, d) = _halves(x), _halves(scale)
+    lost = ((a * c - scaled) + a * d + b * c) + b * d
+    low = np.floor(scaled)
+    # A product just under a whole number is not near a tie, so the tie is low + 0.5.
+    side = (scaled - (low + 0.5)) + lost
+    up = np.where(side == 0, low % 2 != 0, side > 0)
+    return np.copysign(low + up, x)
 
 
 def _fast_to_int(convert: Callable) -> Callable:

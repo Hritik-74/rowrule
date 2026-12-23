@@ -17,6 +17,7 @@ import warnings
 import numpy as np
 
 import rowrule as rr
+from rowrule import _engine
 
 RATES = {"a": 0.1, "b": 2, "c": 3.5}
 LIMIT = 100
@@ -248,7 +249,8 @@ def same(ours, theirs, kind: str) -> bool:
         theirs = int(theirs)
     if type(theirs) is float:
         theirs += 0.0  # a column never holds -0.0
-    return type(ours) is type(theirs) and (ours == theirs) and repr(ours) == repr(theirs)
+    equal = ours == theirs or (ours != ours and theirs != theirs)  # nan+nanj
+    return type(ours) is type(theirs) and equal and repr(ours) == repr(theirs)
 
 
 def edits(r: random.Random, t, data: dict, fn, n: int) -> list[str]:
@@ -279,6 +281,7 @@ def edits(r: random.Random, t, data: dict, fn, n: int) -> list[str]:
 
 def one_round(seed: int, n: int = 60) -> tuple[bool, str]:
     """Returns (ran on the column engine, problem or '')."""
+    _engine.BLOCK = (3, 10, 40, 16_384)[seed % 4]  # rows calculated at a time
     r = random.Random(seed)
     tame = r.random() < 0.7
     nulls = r.random() < (0.15 if tame else 0.5)

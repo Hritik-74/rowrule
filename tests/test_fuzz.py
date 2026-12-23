@@ -7,6 +7,13 @@ import fuzz
 import fuzz_tables
 import pytest
 
+from rowrule import _engine
+
+
+@pytest.fixture(autouse=True)
+def same_block_size_afterwards(monkeypatch):
+    monkeypatch.setattr(_engine, "BLOCK", _engine.BLOCK)
+
 
 @pytest.mark.parametrize("part", range(4))
 def test_random_programs(part):

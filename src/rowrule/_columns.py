@@ -58,7 +58,7 @@ class Column:
     def __len__(self) -> int:
         return len(self.data)
 
-    def take(self, at: np.ndarray) -> Column:
+    def take(self, at: np.ndarray | slice) -> Column:
         missing = None
         if self.missing is not None:
             missing = self.missing[at]
@@ -294,10 +294,10 @@ def stored(column: Column) -> Column:
     return column
 
 
-def scatter(pieces: list[tuple[np.ndarray, Any]], n: int) -> Column:
+def scatter(pieces: list[tuple[np.ndarray | range, Any]], n: int) -> Column:
     """Merge (rows, value) pieces into one column of `n` rows.
 
-    A piece's value is a Column of the same length or a plain Python value. Rows that no
+    The rows are an array of positions, or a range. A piece's value is a Column of the same length or a plain Python value. Rows that no
     piece covers hold filler; the caller tracks them.
     """
     pieces = [(at, v) for at, v in pieces if len(at)]
@@ -325,6 +325,9 @@ def scatter(pieces: list[tuple[np.ndarray, Any]], n: int) -> Column:
         data = np.zeros(n, dtype={"b": bool, "i": np.int64, "f": np.float64}[kind])
     missing = None
     for at, v in pieces:
+        size = len(at)
+        if isinstance(at, range):
+            at = slice(at.start, at.stop)
         if isinstance(v, Column):
             if kind == "O" and v.kind != "O":
                 data[at] = objects(v.tolist())
@@ -339,7 +342,7 @@ def scatter(pieces: list[tuple[np.ndarray, Any]], n: int) -> Column:
             if kind == "O":
                 fill = np.empty(1, dtype=object)
                 fill[0] = v
-                data[at] = np.repeat(fill, len(at))
+                data[at] = np.repeat(fill, size)
             else:
                 data[at] = v
             gone = None
