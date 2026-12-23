@@ -1,4 +1,5 @@
-"""Random linked tables, random rules between them, and random edits, new rows and forks.
+"""Random linked tables, random rules between them, and random edits, forks, new and removed
+rows, new columns and new rules.
 
 After every few steps each value must equal (1) a brand-new table built from the same data
 and (2) ordinary Python objects with no rowrule code involved.
@@ -34,8 +35,9 @@ LINKS = [("boss", "A", "boss_id", "A", "team"), ("b", "A", "b_id", "B", "items")
 class World:
     """The same data and rules in two forms: rowrule tables, and plain lists."""
 
-    def __init__(self, data, rules, tables):
+    def __init__(self, data, rules, tables, extra=None):
         self.data, self.rules, self.tables = data, rules, tables
+        self.extra = extra or {name: [] for name in data}  # numeric columns added later
 
 
 def build(data, rules, engine):
@@ -53,20 +55,27 @@ def new_row(r, name, data, nulls):
     for _, source, on, target, _ in LINKS:
         if source == name:
             row[on] = r.choice([None, 10**6, *data.get(target, {"id": [1]})["id"]])
+    for column, values in data[name].items():
+        if column[0] == "n" and values:  # added later: a value of the type it already has
+            row[column] = r.choice(values)
     return row
 
 
-def number(r, name, order, rules, d=2):
-    """A random numeric expression for a rule on table `name`, using only earlier rules."""
+def number(r, name, extra, rules, d=2):
+    """A random numeric expression for a rule on table `name`, using only earlier rules.
+
+    `extra` has the columns that were added to each table later."""
     def rule_on(table):
+        if extra.get(table) and r.random() < 0.3:
+            return r.choice(extra[table])
         found = [k for k, (owner, _) in rules.items() if owner == table and k[0] == "r"]
         return r.choice(found) if found and r.random() < 0.6 else r.choice(["i", "f", "i", "g"])
     roll = r.random()
     if d <= 0 or roll < 0.25:
         return f"(o.{rule_on(name)} or 0)" if r.random() < 0.8 else f"o.{rule_on(name)}"
     if roll < 0.5:
-        return (f"({number(r, name, order, rules, d - 1)} {r.choice('+-*')} "
-                f"{number(r, name, order, rules, d - 1)})")
+        return (f"({number(r, name, extra, rules, d - 1)} {r.choice('+-*')} "
+                f"{number(r, name, extra, rules, d - 1)})")
     out = [(link, target) for link, source, _, target, _ in LINKS if source == name]
     back = [(b, source) for _, source, _, target, b in LINKS if target == name]
     if roll < 0.72 and out:
@@ -81,9 +90,9 @@ def number(r, name, order, rules, d=2):
     return r.choice(["1", "2.5", "0", "min(o.i or 0, 3)", "round(o.f or 0, 1)"])
 
 
-def make_rule(r, name, label, rules, typed=False):
+def make_rule(r, name, label, rules, typed=False, extra=None):
     def value():
-        return number(r, name, None, rules, 0 if typed else 2)
+        return number(r, name, extra or {}, rules, 0 if typed else 2)
     if label[0] == "r" and (typed or r.random() < 0.35):
         # The type of the whole column hangs on a few rows, so one edit may change every row.
         rest = r.choice(["0", "1", "True", "(o.i or 0)", value()])
@@ -197,6 +206,42 @@ def compare(world, r):
     return ""
 
 
+def change_shape(r, w, name, step, nulls, typed, log):
+    """Remove rows, or add a column or a rule."""
+    t, columns, roll = w.tables[name], w.data[name], r.random()
+    n = len(columns["id"])
+    if roll < 0.45:
+        gone = r.choice([[r.randrange(n)], [r.randrange(n)], r.sample(range(n), r.randint(1, n)),
+                         list(range(n))[::3], list(range(n // 2, n))])
+        log.append(f"remove {name} {gone[:9]}")
+        t.remove(r.choice([gone, [i in gone for i in range(n)], [i - n for i in gone]])
+                 if len(gone) > 1 else gone[0])
+        for key in columns:
+            columns[key] = [v for i, v in enumerate(columns[key]) if i not in gone]
+    elif roll < 0.65:
+        field, draw = f"n{step}", FIELDS[r.choice("if")]
+        new = [None if r.random() < nulls else draw(r) for _ in range(n)]
+        if r.random() < 0.2:
+            t.add(**{field: new[0]})
+            new = new[:1] * n
+        else:
+            t.add(**{field: new})
+        log.append(f"add column {name}.{field} {new[:5]}")
+        columns[field] = new
+        w.extra[name].append(field)
+    else:
+        mine = [k for k, (owner, _) in w.rules.items() if owner == name]
+        if mine and r.random() < 0.4:  # another function in the place of an old one
+            label = r.choice(mine)
+            before = dict(list(w.rules.items())[:list(w.rules).index(label)])
+        else:
+            label, before = f"{r.choice('rrrt')}{step}x", w.rules
+        fn = make_rule(r, name, label, before, typed, w.extra)
+        log.append(f"add rule {name}.{label}")
+        t.add(fn)
+        w.rules = {**w.rules, label: (name, fn)}
+
+
 def one_round(seed: int) -> str:
     r = random.Random(seed)
     typed = r.random() < 0.35  # small tables where one edit changes the type of a whole column
@@ -222,7 +267,11 @@ def one_round(seed: int) -> str:
         t, columns = w.tables[name], w.data[name]
         n = len(columns["id"])
         action = r.random()
-        if typed and action < 0.7:
+        if not n:
+            action = 0.7  # nothing left to change: add rows
+        if n and r.random() < 0.2:
+            change_shape(r, w, name, step, nulls, typed, log)
+        elif n and typed and action < 0.7:
             row, value = r.randrange(n), r.choice([0, 0, 500])
             log.append(f"set {name}.i {row} {value}")
             t.set(row, "i", value)
@@ -255,8 +304,8 @@ def one_round(seed: int) -> str:
             log.append(f"append {name} {rows}")
             t.append(rows if len(rows) > 1 else rows[0])
             for row in rows:
-                for key, value in row.items():
-                    columns[key].append(value)
+                for key in columns:
+                    columns[key].append(row.get(key))
         elif action < 0.84 and len(worlds) < 4:
             if r.random() < 0.6:  # a fork must also update what was calculated before it
                 for k, (owner, _) in w.rules.items():
@@ -267,10 +316,11 @@ def one_round(seed: int) -> str:
             if mine and r.random() < 0.75:
                 k = r.choice(mine)
                 before = dict(list(w.rules.items())[:list(w.rules).index(k)])
-                swap[k] = make_rule(r, name, k, before)
+                swap[k] = make_rule(r, name, k, before, extra=w.extra)
                 changed[k] = name, swap[k]
             log.append(f"fork {name} {list(swap)}")
-            worlds.append(World(copy.deepcopy(w.data), changed, t.fork(**swap).tables))
+            worlds.append(World(copy.deepcopy(w.data), changed, t.fork(**swap).tables,
+                                copy.deepcopy(w.extra)))
             if problem := compare(worlds[-1], r) or compare(w, r):
                 return f"seed {seed}, step {step}: {problem}\n" + "\n".join(log)
         else:

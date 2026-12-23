@@ -38,6 +38,9 @@ SMALL = 50  # up to this many rows, calling the function directly is quicker
 _ALL = "all"  # marks a rule whose every row must be recalculated
 _PANDAS_ROW = {"get", "keys", "items", "values", "to_dict", "iloc", "loc", "at", "iat", "index",
                "name", "isna", "notna", "isnull", "notnull", "apply", "copy"}
+_PANDAS_TABLE = {"drop": "To take rows out, use table.remove(rows)",
+                 "assign": "To add a column, use table.add(name=values)",
+                 "insert": "To add a column, use table.add(name=values)"}
 _PARTLY = "partly"  # some steps of a rule ran as ordinary Python, one value at a time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -239,18 +242,22 @@ def _read(data: Any) -> tuple[dict[str, Column], Any]:
         raise ValueError("a table needs at least one column")
     columns = {}
     for key, values in pairs:
-        if not isinstance(key, str):
-            hint = "For a DataFrame: df.columns = [str(c) for c in df.columns]"
-            if isinstance(key, tuple):
-                hint = 'For a DataFrame: df.columns = ["_".join(map(str, c)) for c in df.columns]'
-            raise TypeError(f"column names must be text, not {_plain(key)!r}. {hint}")
-        if key.startswith("__") and key.endswith("__"):
-            raise ValueError(f"Python uses names like {key!r} itself. Rename the column")
+        _check_name(key)
         columns[key] = from_values(values, name=key).freeze()
     sizes = {key: len(column) for key, column in columns.items()}
     if len(set(sizes.values())) > 1:
         raise ValueError(f"columns have different lengths: {sizes}")
     return columns, index
+
+
+def _check_name(key: Any) -> None:
+    if not isinstance(key, str):
+        hint = "For a DataFrame: df.columns = [str(c) for c in df.columns]"
+        if isinstance(key, tuple):
+            hint = 'For a DataFrame: df.columns = ["_".join(map(str, c)) for c in df.columns]'
+        raise TypeError(f"column names must be text, not {_plain(key)!r}. {hint}")
+    if key.startswith("__") and key.endswith("__"):
+        raise ValueError(f"Python uses names like {key!r} itself. Rename the column")
 
 
 class Table:
@@ -321,8 +328,8 @@ class Table:
         if name not in self:
             pandas = sys.modules.get("pandas")
             if pandas is not None and hasattr(pandas.DataFrame, name):
-                raise UnknownField(f"a rowrule table has no {name!r}. For a pandas DataFrame, "
-                                   "use table.to_pandas()")
+                raise UnknownField(f"a rowrule table has no {name!r}. " + _PANDAS_TABLE.get(
+                    name, "For a pandas DataFrame, use table.to_pandas()"))
         return self[name]
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -455,6 +462,9 @@ class Table:
     def _check_free(self, name: Any, group: Group) -> None:
         if not isinstance(name, str) or not name.isidentifier() or name.startswith("__"):
             raise ValueError(f"a link needs a simple name, not {name!r}")
+        self._check_unused(name, group)
+
+    def _check_unused(self, name: str, group: Group) -> None:
         what = "a column" if name in self._inputs else "a rule" if name in self._rules else ""
         for plan in group.links.values():
             if (plan.source, plan.name) == (self._name, name):
@@ -492,7 +502,8 @@ class Table:
         elif not adding and not close and not links:
             hint += " A link to another table has to be made with link() first."
         if adding:
-            hint += " New columns and rules can only be given to rr.table()."
+            example = f"{name}=..." if name.isidentifier() else f"{{{name!r}: ...}}"
+            hint += f" To add a new column, use table.add({example})."
         return UnknownField(f"table {self._name!r} has no field {name!r}.{hint}")
 
     # -- calculating ---------------------------------------------------------------------
@@ -715,18 +726,9 @@ class Table:
             raise self._unknown(field, adding=True)
         at = self._positions(rows)
         whole = isinstance(rows, slice) and rows == slice(None)
-        listed = np.ndim(rows) == 0 and not isinstance(rows, slice)  # one row: one value
-        listed = not listed and (isinstance(value, Iterable) or hasattr(value, "columns")) \
-            and not isinstance(value, (str, bytes, dict)) and getattr(value, "ndim", 1) > 0
-        if listed:
-            new = from_values(value, name=field)
-            if len(new) != len(at):
-                raise ValueError(f"{len(new)} values for {len(at)} rows")
-            if hasattr(value, "index") and hasattr(value, "array"):
-                self._check_same_index(f"the Series for {field!r}", value.index,
-                                       None if whole else at)
-        else:
-            new = from_values([value], name=field).take(np.zeros(len(at), dtype=np.int64))
+        one_row = np.ndim(rows) == 0 and not isinstance(rows, slice)
+        listed = not one_row and _is_list(value)
+        new = self._values(field, value, at, listed, whole)
         if not len(at):
             return
         with self._group.lock:
@@ -749,6 +751,108 @@ class Table:
             except BaseException:  # even Ctrl-C must not leave old results looking up to date
                 self._forget()
                 raise
+
+    def _values(self, field: str, value: Any, at: np.ndarray, listed: bool, whole: bool) -> Column:
+        """What the user gave for these rows: a list of values, or one value for all of them."""
+        if not listed:
+            return from_values([value], name=field).take(np.zeros(len(at), dtype=np.int64))
+        new = from_values(value, name=field)
+        if len(new) != len(at):
+            raise ValueError(f"{field!r}: {len(new)} values for {len(at)} rows")
+        if hasattr(value, "index") and hasattr(value, "array"):
+            self._check_same_index(f"the Series for {field!r}", value.index, None if whole else at)
+        return new
+
+    def add(self, /, *new: Any, **columns: Any) -> None:
+        """Add rules and input columns: `orders.add(tax, region=["N", "S", "N"])`.
+
+        A rule is a function, as in `rr.table()`. If the table already has a rule with that
+        name, the new one takes its place. A column is a list, an array, a Series, or one value
+        for every row. If its name is not a Python name, pass a dict: `{"unit price": [...]}`.
+
+        After a new name, everything is calculated again when it is next read.
+        """
+        rules: dict[str, Rule] = {}
+        given: list[tuple[Any, Any]] = []
+        for item in new:
+            if hasattr(item, "columns") and hasattr(item, "iloc"):
+                self._check_same_index("the DataFrame", item.index)
+                given += [(name, item.iloc[:, i]) for i, name in enumerate(item.columns)]
+            elif isinstance(item, dict):
+                given += item.items()
+            else:
+                for fn in item if isinstance(item, (list, tuple)) else [item]:
+                    if not callable(fn):
+                        raise TypeError(f"add() takes rules (functions) and columns, not {fn!r}. "
+                                        "For a column, give its name: add(region=[...])")
+                    rule = Rule(fn)
+                    if rule.name in rules:
+                        raise ValueError(f"two rules are named {rule.name!r}")
+                    rules[rule.name] = rule
+        given += columns.items()
+        with self._group.lock:
+            everyone = np.arange(self._size)
+            inputs: dict[str, Column] = {}
+            for name, value in given:
+                _check_name(name)
+                if name in self._inputs:
+                    raise ValueError(f"table {self._name!r} already has a column {name!r}. "
+                                     f"To change it, use table[{name!r}] = ...")
+                if name in inputs:
+                    raise ValueError(f"two columns are named {name!r}")
+                if name in rules:
+                    raise ValueError(f"{name!r} is both a column and a rule. Rename one of them")
+                self._check_unused(name, self._group)
+                column = self._values(name, value, everyone, _is_list(value), True)
+                column.mixed = False
+                inputs[name] = column.freeze()
+            unknown = [name for name in rules if name not in self._rules]
+            for name in unknown:
+                self._check_unused(name, self._group)
+            if inputs or unknown:
+                # Any rule may have looked for this name before and not found it, for example
+                # with getattr(o, "region", None).
+                self._forget()
+                self.__dict__["_inputs"] = {**self._inputs, **inputs}
+            for name, rule in rules.items():
+                self._put(name, rule)
+
+    def _put(self, name: str, rule: Rule) -> None:
+        """A new rule, or another one in the place of the old."""
+        self._states.pop(name, None)
+        self._notes.pop(name, None)
+        self._warned -= {name, (name, "names")}
+        self._rules[name] = rule
+        self._stale(name, None)
+
+    def remove(self, rows: Any) -> None:
+        """Take rows out of the table: `orders.remove(5)` or `orders.remove(orders.total == 0)`.
+
+        `rows` is a position, a slice, a list of positions or a True/False mask, as for `set`.
+        The rows below move up, so positions change; pandas index labels stay with their rows.
+        A link that pointed at a removed row now gives None.
+
+        Everything is calculated again when it is next read, so remove many rows in one call
+        rather than one by one.
+        """
+        with self._group.lock:
+            at = self._positions(rows)
+            if not len(at):
+                return
+            stays = np.ones(self._size, dtype=bool)
+            stays[at] = False
+            left = np.flatnonzero(stays)
+            columns = {name: _kept(column, left) for name, column in self._inputs.items()}
+            index = None if self._index is None else self._index[left]
+            before = self._size
+            self._size = len(left)
+            try:
+                self._replace_inputs(columns, all_links=True)
+            except BaseException:
+                self._size = before
+                raise
+            self._index = index
+            self._forget()
 
     def append(self, rows: Any, index: Any = None) -> None:
         """Add rows at the end: one dict, a list of dicts, a dict of columns or a DataFrame.
@@ -939,7 +1043,8 @@ class Table:
                     hint = "It is a value that a rule uses. To vary it, make the rule with a " \
                            f"function: def make({name}): def rule(o): ...; return rule"
                 else:
-                    hint = f"Its rules are: {', '.join(self._rules) or 'none'}"
+                    hint = f"Its rules are: {', '.join(self._rules) or 'none'}. For a new rule, " \
+                           "make the copy first: copy = table.fork(); copy.add(function)"
                 raise UnknownField(
                     f"table {self._name!r} has no rule {name!r} to replace. {hint}")
         old = self._group
@@ -957,11 +1062,7 @@ class Table:
         for name, fn in rules.items():
             rule = Rule(fn)
             rule.name = name
-            mine._rules[name] = rule
-            mine._states.pop(name, None)
-            mine._notes.pop(name, None)
-            mine._warned -= {name, (name, "names")}
-            mine._stale(name, None)
+            mine._put(name, rule)
         return mine
 
     def __copy__(self) -> Table:
@@ -1158,6 +1259,25 @@ def _check_type(field: str, old: Column, new: Column) -> None:
             raise TypeError(f"column {field!r} holds {was} values, but {value!r} is a {now} value. "
                             f"To change the type, replace the whole column: "
                             f"table[{field!r}] = [...]")
+
+
+def _is_list(value: Any) -> bool:
+    """A value for each row, rather than one value."""
+    return (isinstance(value, Iterable) or hasattr(value, "columns")) \
+        and not isinstance(value, (str, bytes, dict)) and getattr(value, "ndim", 1) > 0
+
+
+def _kept(old: Column, rows: np.ndarray) -> Column:
+    """Only these rows of an input column."""
+    column = old.take(rows)
+    if len(rows) and (_is_empty(column) or column.kind == "O" and column.uniform is None):
+        column = stored(from_list(column.tolist()))  # what is left may be of one type now
+    elif not len(rows) and _is_empty(old):
+        column.missing = np.zeros(0, dtype=bool)  # still a column that has no type yet
+    column.dtype = old.dtype
+    if old.origin is not None:
+        column.origin = old.origin[rows]
+    return column
 
 
 def _joined(old: Column, new: Column, raw: Column) -> Column:

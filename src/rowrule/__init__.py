@@ -4,6 +4,6 @@ from ._errors import CycleError, RowRuleError, RuleError, SlowRuleWarning, Unkno
 from ._explain import Why
 from ._table import Check, Table, table
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["Check", "CycleError", "RowRuleError", "RuleError", "SlowRuleWarning", "Table",
            "UnknownField", "Why", "table"]

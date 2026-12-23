@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rowrule"
-version = "0.1.0"
+version = "0.2.0"
 description = "Write a rule for one record in plain Python. Run it on every row, ask why, and try what-if."
 readme = "README.md"
 license = "MIT"
