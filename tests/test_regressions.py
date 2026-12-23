@@ -6,6 +6,7 @@ import copy
 import datetime as dt
 import difflib
 import threading
+import time
 import warnings
 from decimal import Decimal
 
@@ -66,8 +67,9 @@ def test_ctrl_c_for_real(tmp_path, monkeypatch):
         timer = threading.Timer(wait, _thread.interrupt_main)
         with pytest.raises(KeyboardInterrupt):
             timer.start()
-            for i in range(10**6):
-                t.set(0, "x", i)
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                t.set(0, "x", int(time.monotonic() * 1000))
                 t["r299"]
         assert t["r299"][0] == t["x"][0] + 299
 

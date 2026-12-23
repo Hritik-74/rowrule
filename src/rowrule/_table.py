@@ -129,6 +129,9 @@ class Group:
         self.tables: dict[str, Table] = {}
         self.links: dict[tuple[str, str], LinkPlan] = {}
         self.running: list[tuple[str, str]] = []
+        # Rules in or above a circle, found during one read. Without it, each rule would try the
+        # one below it twice: 2 ** 30 times for 30 rules.
+        self.circles: dict[tuple[str, str], str] | None = None
         self.lock = threading.RLock()
         self.warnings: list[tuple[str, type[Warning]]] = []
 
@@ -137,8 +140,8 @@ class Group:
             _warn(*self.warnings.pop(0))
 
     def split(self) -> None:
-        """After a link is gone, tables that no longer touch each other part ways."""
-        left = dict(self.tables)
+        """Hand the tables over to new groups, one for each set of tables that touch each other."""
+        left, groups = dict(self.tables), []
         while left:
             part, todo = set(), [next(iter(left))]
             while todo:
@@ -150,8 +153,16 @@ class Group:
             group = Group()
             group.tables = {name: left.pop(name) for name in part}
             group.links = {k: p for k, p in self.links.items() if p.source in part}
-            for table in group.tables.values():
-                table._group, table._states = group, {}
+            groups.append(group)
+        before = [(table, table._group, table._states) for table in self.tables.values()]
+        try:
+            for group in groups:
+                for table in group.tables.values():
+                    table._group, table._states = group, {}
+        except BaseException:  # Ctrl-C: all tables move, or none
+            for table, group, states in before:
+                table._group, table._states = group, states
+            raise
 
 
 class State:
@@ -457,8 +468,10 @@ class Table:
             links = self._group.links
             for key, plan in links.items():
                 if key == (self._name, name) or (plan.target, plan.back) == (self._name, name):
-                    self._group.links = {k: p for k, p in links.items() if k != key}
-                    self._group.split()
+                    group = Group()
+                    group.tables = dict(self._group.tables)
+                    group.links = {k: p for k, p in links.items() if k != key}
+                    group.split()
                     return
         raise self._unknown(name)
 
@@ -515,14 +528,21 @@ class Table:
         """A column for the user: everything it depends on is up to date."""
         if name not in self:
             raise self._unknown(name)
-        with self._group.lock:
+        group = self._group
+        with group.lock:
             self._notice_globals()
-            for t, rule in self._deep_order(name):
-                try:
-                    t._column(rule)
-                except CycleError:
-                    pass  # the loop may be in a branch that no row takes
-            column = self._column(name)
+            outer = group.circles
+            try:
+                if outer is None:
+                    group.circles = {}
+                for t, rule in self._deep_order(name):
+                    try:
+                        t._column(rule)
+                    except CycleError:
+                        pass  # the loop may be in a branch that no row takes
+                column = self._column(name)
+            finally:
+                group.circles = outer
         self._group.emit_warnings()
         if strict and column.errors:
             raise self._rule_error(name, sorted(column.errors), column.errors)
@@ -535,8 +555,8 @@ class Table:
                 rule.refresh()
             for name, state in list(t._states.items()):
                 if state.dirty is not _ALL and not unchanged(state.outside):
-                    t._states[name] = State(state.column, state.reads, [], _ALL)
                     t._stale(name, None)
+                    t._states[name] = State(state.column, state.reads, [], _ALL)
 
     def _deep_order(self, name: str) -> list[tuple[Table, str]]:
         """With very many rules, dependencies first: a long chain must not fill the stack."""
@@ -569,20 +589,38 @@ class Table:
             if state is not None and state.dirty is None:
                 return state.column
             here = (self._name, name)
+            outer = group.circles
+            circles = {} if outer is None else outer
+            if here in circles:  # do not go all the way down to the circle again
+                raise CycleError(circles[here])
             if here in group.running:
                 loop = [*group.running[group.running.index(here):], here]
                 raise CycleError(
                     "rules go round in a circle: " + " -> ".join(".".join(s) for s in loop)
                     + (f". Call it as a function instead: {name}(o) * 1.1, or {name}(o.boss) + 1"
                        if len(loop) == 2 else ""))
-            group.running.append(here)
+            running, depth, known = group.running, len(group.running), len(circles)
             try:
+                group.circles = circles
+                running.append(here)
                 before, state = state, self._calculate(name, state)
                 self._states[name] = state
                 if before is not None and before.column.kind != state.column.kind:
-                    self._stale(name, None)
+                    try:
+                        self._stale(name, None)
+                    except BaseException:
+                        self._forget()
+                        raise
+                if len(circles) != known:  # this rule has its own `except` for them
+                    circles.clear()
+            except CycleError as err:
+                circles[here] = str(err)
+                raise
             finally:
-                group.running.pop()
+                # No function call here: Ctrl-C can come after a call, and what stayed in the
+                # list would look like a circle for ever.
+                group.circles = outer
+                del running[depth:]
             return state.column
 
     def _calculate(self, name: str, old: State | None) -> State:
@@ -813,13 +851,19 @@ class Table:
             unknown = [name for name in rules if name not in self._rules]
             for name in unknown:
                 self._check_unused(name, self._group)
-            if inputs or unknown:
-                # Any rule may have looked for this name before and not found it, for example
-                # with getattr(o, "region", None).
+            before = self._inputs, dict(self._rules)
+            try:
+                if inputs or unknown:
+                    # Any rule may have looked for this name before and not found it, for example
+                    # with getattr(o, "region", None).
+                    self._forget()
+                    self._inputs = {**self._inputs, **inputs}
+                for name, rule in rules.items():
+                    self._put(name, rule)
+            except BaseException:  # Ctrl-C: all of it, or nothing
+                self._inputs, self._rules = before
                 self._forget()
-                self._inputs = {**self._inputs, **inputs}
-            for name, rule in rules.items():
-                self._put(name, rule)
+                raise
 
     def _put(self, name: str, rule: Rule) -> None:
         """A new rule, or another one in the place of the old."""
@@ -848,15 +892,7 @@ class Table:
             left = np.flatnonzero(stays)
             columns = {name: _kept(column, left) for name, column in self._inputs.items()}
             index = None if self._index is None else self._index[left]
-            before = self._size
-            self._size = len(left)
-            try:
-                self._replace_inputs(columns, all_links=True)
-            except BaseException:
-                self._size = before
-                raise
-            self._index = index
-            self._forget()
+            self._replace_inputs(columns, len(left), index)
 
     def append(self, rows: Any, index: Any = None) -> None:
         """Add rows at the end: one dict, a list of dicts, a dict of columns or a DataFrame.
@@ -889,15 +925,7 @@ class Table:
                 merged[name] = _joined(old, _adapted(new, old.kind), new)
             if self._index is not None or index is not None:
                 index = self._extended_index(size, labels, index)
-            before = self._size
-            self._size = before + size
-            try:
-                self._replace_inputs(merged, all_links=True)
-            except BaseException:
-                self._size = before
-                raise
-            self._index = index
-            self._forget()
+            self._replace_inputs(merged, self._size + size, index)
 
     def _extended_index(self, size: int, labels: Any, given: Any) -> Any:
         import pandas as pd
@@ -920,17 +948,22 @@ class Table:
                              "other labels with append(rows, index=[...])")
         return new
 
-    def _replace_inputs(self, columns: dict[str, Column], all_links: bool = False) -> None:
-        """Swap in new input columns. If that would break a link, nothing changes."""
-        group, before = self._group, self._inputs
+    def _replace_inputs(self, columns: dict[str, Column], size: int | None = None,
+                        index: Any = None) -> None:
+        """Swap in new input columns, and with `size` another number of rows. If that would
+        break a link, or if Ctrl-C comes in the middle, nothing changes."""
+        group = self._group
+        before = self._inputs, self._size, self._index, group.links
         for column in columns.values():
             column.mixed = False
             column.freeze()
         links = {}
-        self._inputs = {**before, **columns}
         try:
+            self._inputs = {**self._inputs, **columns}
+            if size is not None:
+                self._size, self._index = size, index
             for key, plan in group.links.items():
-                if all_links and self._name in (plan.source, plan.target) \
+                if size is not None and self._name in (plan.source, plan.target) \
                         or any(plan.uses(self._name, name) for name in columns):
                     links[key] = plan.fresh()
                     if plan.target == self._name:
@@ -938,12 +971,13 @@ class Table:
                     else:
                         for name in set(plan.on) & set(columns):
                             hash(tuple(columns[name].tolist()))
+            if links:
+                group.links = {**group.links, **links}
+            if links or size is not None:
+                self._forget()
         except BaseException:
-            self._inputs = before
+            self._inputs, self._size, self._index, group.links = before
             raise
-        if links:
-            group.links = {**group.links, **links}
-            self._forget()
 
     def _forget(self) -> None:
         for t in self._group.tables.values():
@@ -1012,7 +1046,18 @@ class Table:
         return IndexError(f"row {row} is outside the table, which has {self._size} rows{hint}")
 
     def _stale(self, field: str, rows: np.ndarray | None) -> None:
-        """Mark every calculated value that depends on these rows of a field."""
+        """Mark every calculated value that depends on these rows of a field.
+
+        A rule that is marked from top to bottom is not followed any further: what reads it has
+        been marked too. So mark the readers first, and never leave this half done.
+        """
+        try:
+            self._mark_readers(field, rows)
+        except BaseException:
+            self._forget()
+            raise
+
+    def _mark_readers(self, field: str, rows: np.ndarray | None) -> None:
         group = self._group
         readers: dict[tuple[str, str], list] = {}
         for t in group.tables.values():

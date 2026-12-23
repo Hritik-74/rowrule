@@ -2,7 +2,7 @@
 
 ## 0.2.1 (not released)
 
-Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them.
+Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them:
 
 - `remove`, `set` and `why` with a row number from 2**63 to 2**64 - 1 used a row at the end of the
   table. Now this is an `IndexError`, as for any other row that does not exist. (`set` and `why`
@@ -12,6 +12,15 @@ Three bugs that gave a wrong result without an error. Thanks to the reviewer who
   old. The table now keeps its own copy and hands out copies. (Also in 0.1.0.)
 - In a NumPy masked array of `uint64` with a number of 2**63 or more, masked values were read as
   real numbers. They are missing values again. (Also in 0.1.0.)
+
+Two more that turned up while testing these. Both are in 0.1.0 too:
+
+- Ctrl-C at an unlucky moment could leave a table half changed, with old results, or in a state
+  where the next read never ended. Now `append`, `remove`, `add`, `link` and `unlink` happen
+  completely or not at all, and after Ctrl-C the table gives the right results.
+- When rules went round in a circle after an edit, the `CycleError` took four times as long for
+  each rule above the circle: 30 seconds with 16 rules. Now it comes at once. With about 100
+  rules it was a `RecursionError` instead.
 
 ## 0.2.0 (2026-12-23)
 
