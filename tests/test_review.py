@@ -171,6 +171,33 @@ def test_a_frame_with_lists_and_missing_cells_comes_back_the_same():
 # -- big unsigned numbers lost their mask ----------------------------------------------------
 
 
+@pytest.mark.parametrize("rows", [
+    np.array([[0, 1], [2, 3]], dtype=object), np.array([[1, 2]], dtype=object),
+    np.array([[1], [2]], dtype=object), np.array([[4]], dtype=object),
+    np.array([[[0, 1]]], dtype=object), np.array([[-1, 0]], dtype=object),
+    np.array([[2**70, 0]], dtype=object),
+    np.array([[0, 1], [2, 3]]), [[0, 1], [2, 3]], "DataFrame"],
+    ids=lambda rows: str(rows).replace("\n", ""))
+def test_a_table_of_positions_is_refused(rows):
+    """Found in 0.2.1: one of dtype object was read as one long list of rows."""
+    if isinstance(rows, str):
+        rows = pytest.importorskip("pandas").DataFrame([[0, 1], [2, 3]], dtype=object)
+    t = rr.table({"x": [10, 20, 30, 40, 50, 60]})
+    for change in (lambda: t.remove(rows), lambda: t.set(rows, "x", 0)):
+        with pytest.raises(TypeError, match="positions"):
+            change()
+    assert t["x"].tolist() == [10, 20, 30, 40, 50, 60]
+
+
+@pytest.mark.parametrize("rows, left", [
+    (np.array([0, -1], dtype=object), [20, 30]), (np.array(1, dtype=object), [10, 30, 40]),
+    (np.array([], dtype=object), [10, 20, 30, 40])], ids=["array", "one number", "empty"])
+def test_one_list_of_positions_with_dtype_object(rows, left):
+    t = rr.table({"x": [10, 20, 30, 40]})
+    t.remove(rows)
+    assert t["x"].tolist() == left
+
+
 @pytest.mark.parametrize("dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int64",
                                    "float32", "float64", "bool", "object", "U5", "M8[us]"])
 @pytest.mark.parametrize("mask", [[0, 1, 0], [1, 0, 0], [1, 1, 1], [0, 0, 0], [1, 1, 0]])

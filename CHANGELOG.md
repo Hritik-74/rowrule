@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2 (not released)
+
+- `remove` and `set` with a two-dimensional NumPy array of dtype `object`, or a DataFrame of such
+  columns, read it as one long list of rows and removed or changed all of them. Now this is a
+  `TypeError`, as for any other two-dimensional array. (New in 0.2.1.)
+
 ## 0.2.1 (2026-12-23)
 
 Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them:

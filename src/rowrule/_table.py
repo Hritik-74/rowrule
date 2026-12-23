@@ -1014,7 +1014,7 @@ class Table:
                     "rows are positions (0, 1, 2 ...), and these look like index labels. Use "
                     "table.position(labels), or labels.to_numpy() if they really are positions")
         array = np.asarray(rows)
-        if array.dtype.kind in "fO" and array.size:
+        if array.dtype.kind in "fO" and array.size and array.ndim < 2:
             # Whole numbers all the same: one is too big for NumPy, or they are from old pandas.
             listed = rows if isinstance(rows, (list, tuple)) else array.ravel().tolist()
             if all(type(row) is int for row in listed):
