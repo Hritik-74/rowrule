@@ -110,10 +110,10 @@ Run it yourself: `python examples/compare.py`.
   or link tables, without writing that part yourself.
 
 **About the answers that differ.** They are all rows where the exact amount ends in half a cent,
-such as 6400.585. A float cannot hold that number, so Python, NumPy, Numba and pandas sometimes round
-it up and sometimes down. ZEN counts in decimals and always rounds half a cent up, as on paper. If
-your rules need that too, count in whole cents or use `decimal.Decimal`. rowrule runs both,
-`Decimal` at about the speed of a plain loop:
+such as 4250.765. A float cannot hold that number, so Python, NumPy, Numba and pandas sometimes
+round it up and sometimes down. ZEN counts in decimals and always rounds half a cent up, as on
+paper. If your rules need that too, count in whole cents or use `decimal.Decimal`. rowrule runs
+both, `Decimal` at about the speed of a plain loop:
 
 ```python
 from decimal import ROUND_HALF_UP, Decimal
@@ -123,7 +123,8 @@ def net(o):
     return (o.price * Decimal("0.85")).quantize(Decimal("0.01"), ROUND_HALF_UP)
 
 
-rr.table({"price": [Decimal("7530.10")]}, [net])["net"]     # Decimal('6400.59'), not 6400.58
+exact = rr.table({"price": [Decimal("5000.90")]}, [net])
+exact["net"][0]               # Decimal('4250.77'); round(5000.9 * 0.85, 2) is 4250.76
 ```
 
 ## Tables

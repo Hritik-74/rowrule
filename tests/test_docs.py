@@ -25,6 +25,7 @@ def test_readme_code_runs_top_to_bottom(capsys, tmp_path):
     assert space["sheet"].to_pandas()["total"].to_dict() == {
         "SO-1": 0, "SO-2": 25, "SO-3": 0, "SO-4": 40}
     assert repr(space["parts"].errors("share")) == "{1: ZeroDivisionError('division by zero')}"
+    assert str(space["exact"]["net"][0]) == "4250.77" and round(5000.9 * 0.85, 2) == 4250.76
     assert repr(space["orders"].check()) == "OK: 9 values identical to plain Python"
     assert space["orders"]["vat"].tolist() == [
         round(v * 0.18, 2) for v in space["orders"]["payable"].tolist()]
