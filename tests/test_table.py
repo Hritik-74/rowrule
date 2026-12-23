@@ -518,9 +518,9 @@ def test_helpful_refusals():
         b.fork(fee=raised)
     with pytest.raises(rr.CycleError, match="Call it as a function"):
         a.fork(fee=raised).fee
-    with pytest.raises(rr.UnknownField, match="only be given to rr.table"):
+    with pytest.raises(rr.UnknownField, match="To add a new column, use"):
         a["new"] = 1
-    with pytest.raises(rr.UnknownField, match="only be given to rr.table"):
+    with pytest.raises(rr.UnknownField, match="To add a new column, use"):
         a.new = 1
     with pytest.raises(TypeError, match="order is set"):
         a.set("x", 0, 5)

@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: ["**"]  # not again for a release tag: that code was tested on its branch
   pull_request:
   workflow_dispatch:
 
@@ -20,11 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]  # for macOS see mac.yml
         python: ["3.10", "3.12", "3.14"]
-        exclude:  # GitHub has few Mac machines: test the oldest and the newest Python there
-          - os: macos-latest
-            python: "3.12"
         include:
           - os: ubuntu-latest
             python: "3.10"

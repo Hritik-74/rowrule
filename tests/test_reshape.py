@@ -270,6 +270,9 @@ def test_pandas_labels_and_dtypes_survive():
     out = t.to_pandas()
     pd.testing.assert_frame_equal(out[list(frame)], frame.drop("x"))
     assert out["month"].tolist() == [1, 2, 2]
+    t.set(0, "n", 7)  # also when the column is edited afterwards
+    assert t.to_pandas()["n"].dtype == np.uint8 and t["n"].tolist() == [7, 3, 4]
+    t.set(0, "n", 1)
     t.remove(t.position(["w", "y"]))  # only missing values are left in two columns
     pd.testing.assert_frame_equal(t.to_pandas()[list(frame)], frame.loc[["z"]])
     t.append({"n": 9, "when": dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc), "maybe": 5},

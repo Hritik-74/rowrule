@@ -2,8 +2,26 @@
 
 [![tests](https://github.com/Hritik-74/rowrule/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Hritik-74/rowrule/actions/workflows/tests.yml)
 
-Write a rule for **one** record in plain Python. Run it on every row, ask **why** a value came
-out the way it did, and try **what-if** changes without touching the original.
+**"Why is this amount 5651.65?"** Ask the table:
+
+```python
+print(orders.why(0, "payable"))
+```
+
+```text
+payable = 5651.65
+  | return round(o.total - o.total * o.discount, 2)
+    total = 6649.0
+    discount = 0.15
+      | if o.total > 5000 and o.years > 2  -> yes  (6649.0 > 5000: yes, 6 > 2: yes)
+      | return 0.15
+        total = 6649.0
+        years = 6
+```
+
+You write a rule for **one** record in plain Python. rowrule runs it on every row, tells you
+**why** a value came out the way it did, and lets you try **what-if** changes without touching the
+original. This is all the code behind the answer above:
 
 ```python
 import rowrule as rr
@@ -24,18 +42,6 @@ def payable(o):
 orders = rr.table({"total": [6649.0, 850.0, 2400.0], "years": [6, 1, 4]}, [discount, payable])
 
 orders["payable"]             # array([5651.65,  850.  , 2280.  ])
-print(orders.why(0, "payable"))
-```
-
-```text
-payable = 5651.65
-  | return round(o.total - o.total * o.discount, 2)
-    total = 6649.0
-    discount = 0.15
-      | if o.total > 5000 and o.years > 2  -> yes  (6649.0 > 5000: yes, 6 > 2: yes)
-      | return 0.15
-        total = 6649.0
-        years = 6
 ```
 
 Rules are ordinary functions. There is no decorator, no base class and no special syntax, so you
@@ -69,6 +75,45 @@ rowrule keeps the readable version and adds the rest.
 It fits data that stays about the same while you ask questions about it: a month of orders, a
 payroll run, a list of applicants. It is not a database, and not for a stream of new rows.
 
+## Why?
+
+`why(row, field)` shows every value that was read, every condition with its numbers, local
+variables, global constants, which row a link led to, and what `min`, `max` and `sum` gave, so you
+can see the amount before a cap. `orders[17].total` means row 17 of the table behind `orders`.
+
+`.steps`, `.reads` and `.to_dict()` give the same as data, with the table, row and index label,
+for an audit log.
+
+## How it compares
+
+The rule at the top on 100,000 rows, in each tool the fastest way we know, on a small laptop:
+
+| | time | same answers as the plain Python rule | tells you why |
+|---|---|---|---|
+| Numba 0.68, once compiled (the first call takes 1.2 s) | 0.3 ms | 1.4% of the rows differ by 0.01 | no |
+| NumPy by hand, `np.select` | 2.2 ms | 1.4% of the rows differ by 0.01 | no |
+| **rowrule**, including building the table | 29 ms | all | yes, with the source line |
+| `[rule(o) for o in df.itertuples()]` | 190 ms | all | no |
+| rule-engine 5.2 | 1,800 ms | all | no |
+| ZEN 2.1, `evaluate_batch` | 4,200 ms | 1.7% of the rows differ by 0.01 | a trace with the result of each step |
+| `df.apply(rule, axis=1)` | 5,700 ms | 1.4% of the rows differ by 0.01 | no |
+
+Run it yourself: `python examples/compare.py`.
+
+- **Take NumPy or Numba if speed is all you need.** They are much faster than rowrule. What you
+  give up is the "why", and code that still looks like the rule.
+- **Take [ZEN](https://github.com/gorules/zen) if people who do not write Python must edit the
+  rules**, or if several languages must share them. Its rules are JSON, made in a visual editor.
+- **Take [rule-engine](https://github.com/zeroSteiner/rule-engine) if users type the conditions
+  themselves.** It runs text such as `total > 5000`, not Python code.
+- **Take rowrule if the rules are Python**, and you want to explain single results, try changes,
+  or link tables, without writing that part yourself.
+
+Every answer that differs is exactly half a cent on paper, such as 6400.585. A float cannot hold
+that number, so Python's `round` and the others end up on different sides, and none of them is
+always the one you would get on paper. If your rules must round half a cent up, count in whole cents
+or use `decimal.Decimal`. rowrule runs both, `Decimal` at about the speed of a plain loop.
+
 ## Tables
 
 `rr.table(data, rules, name="orders")` takes a pandas DataFrame, a dict of columns or a list of
@@ -92,15 +137,31 @@ orders.set(1, "total", 7000)              # one row
 orders.set([0, 2], "years", [1, 9])       # several rows, or a slice, or a True/False mask
 orders["total"] = orders["total"] * 1.1   # the whole column (not *=, the array is read-only)
 orders.append({"total": 120, "years": 0})
+orders.remove(3)                          # one row, or several, chosen as for set()
 ```
 
 Results are always up to date. After `set`, only the rows that need it are calculated again.
-After `append`, or a change to a column that links two tables, everything is, so add many rows in
-one call. Columns that you leave out of `append` become missing values.
+After `append`, `remove`, or a change to a column that links two tables, everything is, so add or
+remove many rows in one call. Columns that you leave out of `append` become missing values.
 
-**Rows are positions** (0, 1, 2 ...), like `iloc` in pandas, not index labels. This matters after
-filtering a DataFrame: if its index is now 1, 2, 5, then `set(2, ...)` changes the row with label
-5. To use labels:
+New columns and rules can come later:
+
+```python
+def vat(o):
+    return round(o.payable * o.vat_rate, 2)
+
+
+orders.add(vat, vat_rate=0.18)            # a list, an array or a Series, or one value for all
+orders["vat"]
+```
+
+If the name of a column is not a Python name, pass a dict: `orders.add({"unit price": 10})`. Adding
+a rule under the name of an old rule replaces it. Only `add` makes something new, so a typo such as
+`orders["totl"] = 0` is an error.
+
+**Rows are positions** (0, 1, 2 ...), like `iloc` in pandas, not index labels. After `remove`, the
+rows below move up. If you filtered a DataFrame and its index is now 1, 2, 5, then `set(2, ...)`
+changes the row with label 5. To use labels:
 
 ```python
 import pandas as pd
@@ -125,8 +186,8 @@ trial["total"] = trial["total"] * 1.1
 trial["payable"].sum() - orders["payable"].sum()
 ```
 
-To try another rule, give it to `fork` under the name of the old one. Rules are plain functions,
-so a new one can call the old one:
+To try another rule, give it to `fork` under the name of the old one. (For a rule that is new,
+`fork()` first, then `add`.) Rules are plain functions, so a new one can call the old one:
 
 ```python
 def more(o):
@@ -213,15 +274,6 @@ parts.errors("share")                     # {1: ZeroDivisionError('division by z
 parts.to_pandas(errors="missing")         # row 1 has no share; errors() says why
 ```
 
-## Why?
-
-`why(row, field)` shows every value that was read, every condition with its numbers, local
-variables, global constants, which row a link led to, and what `min`, `max` and `sum` gave, so you
-can see the amount before a cap. `orders[17].total` means row 17 of the table behind `orders`.
-
-`.steps`, `.reads` and `.to_dict()` give the same as data, with the table, row and index label,
-for an audit log.
-
 ## Is it right?
 
 rowrule reads your function and, where it can, runs it on whole columns at once. Where it cannot,
@@ -230,7 +282,7 @@ or is not sure, it calls your function row by row, so unusual Python is slower, 
 You do not have to take that on trust:
 
 ```python
-orders.check()                # OK: 8 values identical to plain Python
+orders.check()                # OK: 9 values identical to plain Python
 print(orders.speed())         # which rules run on whole columns, and why others do not
 ```
 
@@ -239,19 +291,16 @@ tolerance. The test suite does the same with random rules, tables, edits and for
 
 ## Speed
 
-100,000 rows, one pricing rule, on a small laptop (`python examples/benchmark.py`):
+"How it compares" has the time for a whole table. After that, in a table of 100,000 rows
+(`python examples/benchmark.py`):
 
 | | time |
 |---|---|
-| `df.apply(rule, axis=1)` | 5,400 ms |
-| `[rule(o) for o in df.itertuples()]` | 145 ms |
-| **rowrule**, including building the table | 31 ms |
-| `np.select` / `np.where` written by hand | 3.5 ms |
-| rowrule: change one row and read the result | 0.3 ms |
-| rowrule: `why()` | 3 ms |
+| change one row and read the result | 0.2 ms |
+| `fork()` | under 0.1 ms |
+| `why()` | 3 ms |
 
-Hand-written NumPy is still the fastest. If you need the last few milliseconds and nothing else,
-use that. Below roughly a thousand rows, speed is not a reason to use rowrule.
+Below roughly a thousand rows, speed is not a reason to use rowrule.
 
 **Fast:** arithmetic, comparisons, `and` / `or` / `not`, `if` / `elif` / `else`, early `return`,
 local variables, `round`, `min`, `max`, `abs`, `int`, `float`, `len`, and sums over linked tables.
@@ -283,7 +332,6 @@ are all fine. What to change:
 
 - **`round` is Python's own.** It rounds the exact value of the float. `np.round` and
   `Series.round` can differ by a cent, because they multiply first.
-
 - **A column has one type.** If a rule returns `0` on some rows and `0.5` on others, the column
   holds floats, so other rules see `0.0`. In the same way `True` next to `7` becomes `1`, and
   there is no `-0.0`. From Python 3.12 this can change the last digit of a `sum`, because Python
@@ -301,8 +349,6 @@ are all fine. What to change:
 - **A rule that follows itself up a chain**, such as an employee's level that depends on the
   manager's level, must call itself as a function: `1 + level(o.boss)`. Reading `o.boss.level`
   raises `CycleError`.
-- **New columns and rules** are given to `rr.table()`; they cannot be added later. Rows cannot be
-  removed.
 - Everything is in memory, in one process.
 
 ## Examples
@@ -310,7 +356,8 @@ are all fine. What to change:
 - [`examples/pricing.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/pricing.py): discounts, linked customers, what-if
 - [`examples/loans.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/loans.py): decisions with missing data
 - [`examples/payroll.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/payroll.py): pandas in, pandas out, helper functions
-- [`examples/benchmark.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/benchmark.py): the numbers above, on your machine
+- [`examples/benchmark.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/benchmark.py) and
+  [`examples/compare.py`](https://github.com/Hritik-74/rowrule/blob/main/examples/compare.py): the numbers above, on your machine
 
 ## Development
 
@@ -318,7 +365,7 @@ are all fine. What to change:
 pip install -e ".[test]"
 pytest
 python tests/fuzz.py --programs 20000 --seed 1          # random rules against plain Python
-python tests/fuzz_tables.py --worlds 500 --seed 1       # random linked tables, edits and forks
+python tests/fuzz_tables.py --worlds 500 --seed 1       # random linked tables, edits, forks
 ```
 
 MIT license.

@@ -14,7 +14,8 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 def test_readme_code_runs_top_to_bottom(capsys, tmp_path):
     file = tmp_path / "readme_code.py"
-    file.write_text("\n".join(re.findall(r"```python\n(.*?)```", README, re.S)), encoding="utf-8")
+    first, *rest = re.findall(r"```python\n(.*?)```", README, re.S)  # first the question, then code
+    file.write_text("\n".join([rest[0], first, *rest[1:]]), encoding="utf-8")
     space = runpy.run_path(str(file))
     printed = capsys.readouterr().out
     shown = re.search(r"```text\n(.*?)```", README, re.S).group(1)
@@ -24,14 +25,16 @@ def test_readme_code_runs_top_to_bottom(capsys, tmp_path):
     assert space["sheet"].to_pandas()["total"].to_dict() == {
         "SO-1": 0, "SO-2": 25, "SO-3": 0, "SO-4": 40}
     assert repr(space["parts"].errors("share")) == "{1: ZeroDivisionError('division by zero')}"
-    assert repr(space["orders"].check()) == "OK: 8 values identical to plain Python"
+    assert repr(space["orders"].check()) == "OK: 9 values identical to plain Python"
+    assert space["orders"]["vat"].tolist() == [
+        round(v * 0.18, 2) for v in space["orders"]["payable"].tolist()]
     assert space["orders"].check()
     assert "row by row" not in space["orders"].speed() + space["customers"].speed()
 
 
 def test_readme_first_result():
     space = {}
-    exec(re.search(r"```python\n(.*?)```", README, re.S).group(1), space)
+    exec(re.findall(r"```python\n(.*?)```", README, re.S)[1], space)
     assert repr(space["orders"]["payable"]) == "array([5651.65,  850.  , 2280.  ])"
     assert repr(space["orders"].check()) == "OK: 6 values identical to plain Python"
 

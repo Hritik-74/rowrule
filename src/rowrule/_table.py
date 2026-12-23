@@ -813,7 +813,7 @@ class Table:
                 # Any rule may have looked for this name before and not found it, for example
                 # with getattr(o, "region", None).
                 self._forget()
-                self.__dict__["_inputs"] = {**self._inputs, **inputs}
+                self._inputs = {**self._inputs, **inputs}
             for name, rule in rules.items():
                 self._put(name, rule)
 
