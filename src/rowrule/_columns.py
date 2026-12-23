@@ -7,6 +7,7 @@ against NaN by accident.
 
 from __future__ import annotations
 
+import collections
 import copy
 import datetime
 import decimal
@@ -89,6 +90,35 @@ class Column:
 def objects(values: Sequence) -> np.ndarray:
     """An object array that never tries to unpack lists or tuples inside `values`."""
     return np.fromiter(values, dtype=object, count=len(values))
+
+
+_CONTAINERS = (list, dict, set, bytearray, collections.deque, np.ndarray)
+
+
+def _has_container(value: Any) -> bool:
+    return isinstance(value, _CONTAINERS) or (
+        isinstance(value, tuple) and any(map(_has_container, value)))
+
+
+def own(values: list) -> list:
+    """The same values, but every list, dict or other container is a copy.
+
+    Used for what comes in and for what goes out: if the caller could change a list inside the
+    table, results that were calculated from it would be out of date and nobody would know.
+    """
+    if not any(issubclass(t, (*_CONTAINERS, tuple)) for t in set(map(type, values))):
+        return values
+    return [copy.deepcopy(v) if _has_container(v) else v for v in values]
+
+
+def for_user(column: Column) -> list:
+    """The values of a column, to hand out."""
+    return own(column.tolist()) if may_hold_containers(column) else column.tolist()
+
+
+def may_hold_containers(column: Column) -> bool:
+    return column.kind == "O" and (
+        column.uniform is None or issubclass(column.uniform, (*_CONTAINERS, tuple)))
 
 
 NUMPY_INSIDE = ("a NumPy function or value inside a rule. Python's own round(), max() or "
@@ -210,9 +240,7 @@ def from_values(values: Any, *, name: str = "column") -> Column:
     found = set(map(type, values))
     if any(hasattr(t, "nanosecond") or hasattr(t, "nanoseconds") for t in found):
         values = list(map(_python_date, values))
-    if found & {list, dict, set, bytearray, np.ndarray}:
-        values = copy.deepcopy(values)  # a later change to the caller's list must not leak in
-    return stored(from_list(list(values)))
+    return stored(from_list(own(list(values))))
 
 
 def _python_date(value: Any) -> Any:
@@ -235,7 +263,10 @@ def _from_numeric_array(array: np.ndarray, missing: np.ndarray | None = None) ->
         return Column(array.astype(bool), missing)
     if kind in "iu":
         if kind == "u" and len(array) and int(array.max()) > INT_MAX:
-            return from_list(array.tolist())
+            values = array.tolist()
+            if missing is not None:
+                values = [None if gone else v for v, gone in zip(values, missing.tolist())]
+            return from_list(values)
         return Column(array.astype(np.int64), missing)
     if array.dtype.itemsize > 8:
         raise TypeError(f"{array.dtype} is more precise than a Python float")
@@ -276,8 +307,13 @@ def _from_pandas(series: Any) -> Column:
         values = series.tolist()
         if getattr(dtype, "kind", "O") in "mM":
             values = list(map(_python_date, values))
+    origin = series.array.copy()
+    if isinstance(dtype, np.dtype) and dtype.kind == "O":
+        copied = own(values)
+        if copied is not values:
+            values, origin = copied, type(series)(objects(copied), dtype=object).array
     column = stored(from_list(values))
-    column.origin, column.dtype = series.array.copy(), dtype
+    column.origin, column.dtype = origin, dtype
     return column
 
 

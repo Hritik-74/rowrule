@@ -21,10 +21,13 @@ from ._columns import (
     Column,
     all_missing,
     exact_float,
+    for_user,
     from_list,
     from_values,
     is_missing,
+    may_hold_containers,
     objects,
+    own,
     stored,
     type_is_certain,
 )
@@ -977,6 +980,9 @@ class Table:
                     "rows are positions (0, 1, 2 ...), and these look like index labels. Use "
                     "table.position(labels), or labels.to_numpy() if they really are positions")
         array = np.asarray(rows)
+        listed = rows if isinstance(rows, (list, tuple)) else [rows]
+        if array.dtype.kind in "fO" and array.size and all(type(row) is int for row in listed):
+            raise self._outside(max(listed, key=abs))  # too big for NumPy's whole numbers
         if array.dtype == bool:
             if array.shape != (n,):
                 raise IndexError(f"the mask has shape {array.shape}, the table has {n} rows")
@@ -986,16 +992,19 @@ class Table:
         if array.dtype.kind not in "iu" or array.ndim > 1:
             raise TypeError(f"rows must be positions (whole numbers), not {rows!r}. "
                             "Use table.find(...) or table.position(label) to look up a row")
+        low, high = int(array.min()), int(array.max())  # before int64, where 2**64 - 1 is -1
+        if low < -n or high >= n:
+            raise self._outside(high if high >= n else low)
         at = np.atleast_1d(array).astype(np.int64)
-        if at.min() < -n or at.max() >= n:
-            bad = int(at.max() if at.max() >= n else at.min())
-            hint = "" if self._index is None or bad not in self._index else \
-                f". Rows are positions; for the index label {bad}, use table.position({bad})"
-            raise IndexError(f"row {bad} is outside the table, which has {n} rows{hint}")
         at = np.where(at < 0, at + n, at)
         if len(np.unique(at)) != len(at):
             raise ValueError("the same row is listed twice")
         return at
+
+    def _outside(self, row: int) -> IndexError:
+        hint = "" if self._index is None or row not in self._index else \
+            f". Rows are positions; for the index label {row}, use table.position({row})"
+        return IndexError(f"row {row} is outside the table, which has {self._size} rows{hint}")
 
     def _stale(self, field: str, rows: np.ndarray | None) -> None:
         """Mark every calculated value that depends on these rows of a field."""
@@ -1381,7 +1390,7 @@ def _patch(old: Column, rows: np.ndarray, new: Column) -> Column | None:
 
 
 def _to_numpy(column: Column) -> np.ndarray:
-    if column.missing is None:
+    if column.missing is None and not may_hold_containers(column):
         return column.data
     if column.kind in "if":
         try:
@@ -1392,17 +1401,20 @@ def _to_numpy(column: Column) -> np.ndarray:
             data[column.missing] = np.nan
             data.setflags(write=False)
             return data
-    data = objects(column.tolist())
+    data = objects(for_user(column))
     data.setflags(write=False)
     return data
 
 
 def _to_series(column: Column, index: Any, pd: Any) -> Any:
     if column.origin is not None:
-        return pd.Series(column.origin.copy(), index=index, dtype=column.dtype)
+        origin = column.origin.copy()
+        if column.dtype == object and may_hold_containers(column):
+            origin = objects(own(list(origin)))
+        return pd.Series(origin, index=index, dtype=column.dtype)
     if column.dtype is not None:  # edited since: use the first dtype if it still fits
         try:
-            series = pd.Series(column.tolist(), index=index, dtype=column.dtype)
+            series = pd.Series(for_user(column), index=index, dtype=column.dtype)
             if from_values(series).tolist() == column.tolist():
                 return series
         except Exception:
@@ -1413,7 +1425,7 @@ def _to_series(column: Column, index: Any, pd: Any) -> Any:
         return pd.Series(pd.arrays.BooleanArray(column.data.copy(), column.missing.copy()), index)
     if column.kind == "O":
         # Let pandas recognise dates and text, but not guess at numbers: it could lose digits.
-        return pd.Series(column.tolist(), index=index,
+        return pd.Series(for_user(column), index=index,
                          dtype=object if column.uniform is None else None)
     return pd.Series(np.array(_to_numpy(column)), index=index)
 

@@ -358,7 +358,8 @@ are all fine. What to change:
   `table.recalculate()`.
 - **Records** are for reading. Compare them with `==`, not `is`, and do not return them, keep
   them, or pass them to a cached function.
-- **Lists or dicts in cells**: change them with `set`, not in place.
+- **Lists or dicts in cells** are copied on the way in and on the way out, so change them with
+  `set`. Objects of your own classes are not copied: do not change them in place.
 - **A rule that follows itself up a chain**, such as an employee's level that depends on the
   manager's level, must call itself as a function: `1 + level(o.boss)`. Reading `o.boss.level`
   raises `CycleError`.

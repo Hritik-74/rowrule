@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 (not released)
+
+Three bugs that gave a wrong result without an error. Thanks to the reviewer who found them.
+
+- `remove`, `set` and `why` with a row number from 2**63 to 2**64 - 1 used a row at the end of the
+  table. Now this is an `IndexError`, as for any other row that does not exist. (`set` and `why`
+  had this in 0.1.0 too.)
+- A list, dict or array inside a cell could be changed from outside, through the DataFrame it came
+  from, `table["column"]`, `to_pandas()` or `why().value`. Results calculated from it then stayed
+  old. The table now keeps its own copy and hands out copies. (Also in 0.1.0.)
+- In a NumPy masked array of `uint64` with a number of 2**63 or more, masked values were read as
+  real numbers. They are missing values again. (Also in 0.1.0.)
+
 ## 0.2.0 (2026-12-23)
 
 - `table.remove(rows)` takes rows out.

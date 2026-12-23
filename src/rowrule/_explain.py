@@ -12,6 +12,7 @@ import decimal
 import re
 from typing import TYPE_CHECKING, Any
 
+from ._columns import own
 from ._records import Record, Records, View
 
 if TYPE_CHECKING:
@@ -47,7 +48,8 @@ class Why:
 
     def __init__(self, field: str, value: Any, kind: str, table: str | None = None,
                  row: int | None = None, label: Any = None):
-        self.field, self.value, self.kind = field, value, kind
+        self.field, self.kind = field, kind
+        self.value = value if kind == "constant" else own([value])[0]
         self.table, self.row, self.label = table, row, label
         self._shown, self._note = _text(value), "  (constant)" if kind == "constant" else ""
         self.steps: list[str] = []
