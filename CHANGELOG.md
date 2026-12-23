@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2 (not released)
+## 0.2.2 (2026-12-24)
 
 - `remove` and `set` with a two-dimensional NumPy array of dtype `object`, or a DataFrame of such
   columns, read it as one long list of rows and removed or changed all of them. Now this is a
